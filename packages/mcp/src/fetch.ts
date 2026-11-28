@@ -1,4 +1,4 @@
-import type { LumoAuthInfo, LumoMcpAuth } from './auth';
+import type { LumoAuthInfo, LumoMcpAuth, ProtectOptions } from './auth';
 import { LumoAuthChallenge } from './challenge';
 
 /**
@@ -39,10 +39,19 @@ export async function discoveryFetchResponse(auth: LumoMcpAuth, request: Request
 export async function fetchGate(
     auth: LumoMcpAuth,
     request: Request,
-    options: { requiredScopes?: string[] } = {},
+    options: ProtectOptions = {},
 ): Promise<LumoAuthInfo | Response> {
     try {
-        return await auth.authenticate({ method: request.method, url: request.url, headers: request.headers }, options);
+        const info = await auth.authenticate({ method: request.method, url: request.url, headers: request.headers }, options);
+        if (options.toolScopes && request.method === 'POST' && request.body) {
+            const body: unknown = await request
+                .clone()
+                .json()
+                .catch(() => undefined);
+            const challenge = await auth.toolScopeChallenge(info, body, options.toolScopes);
+            if (challenge) return challengeResponse(challenge);
+        }
+        return info;
     } catch (error) {
         if (error instanceof LumoAuthChallenge) return challengeResponse(error);
         console.error('[lumoauth] authentication is not configured correctly:', error);

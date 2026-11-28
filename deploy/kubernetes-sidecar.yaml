@@ -1,8 +1,23 @@
-# Kubernetes Sidecar Deployment for securing any internal MCP server with LumoAuth
-# The MCP server listens on localhost:8000 (loopback only); the lumoauth-proxy
-# sidecar listens on 0.0.0.0:8080, serves RFC 9728 discovery, verifies Bearer/DPoP
-# tokens, enforces per-tool Zanzibar policies + JIT step-up, and injects verified
-# X-LumoAuth-* and X-LumoAuth-Vault-*-Token headers to the upstream container.
+# Kubernetes Deployment that secures an internal MCP server with LumoAuth.
+# The MCP server listens on 127.0.0.1:8000 (loopback only); the lumoauth
+# sidecar listens on 0.0.0.0:8080, serves RFC 9728 discovery, verifies Bearer
+# and DPoP tokens, applies LumoAuth's per-tool policy, and sends the verified
+# X-LumoAuth-* headers to the upstream container.
+#
+# Before you apply it:
+#   1. Build the sidecar image from the Dockerfile at the root of this
+#      repository and push it to a registry your cluster can pull from. There
+#      is no published image:
+#        docker build -t registry.example.com/lumoauth-mcp:1.4.0 .
+#        docker push registry.example.com/lumoauth-mcp:1.4.0
+#      Then set `image:` of the lumoauth container below.
+#   2. Replace the upstream image with your MCP server.
+#   3. Register the MCP server in LumoAuth with the public HTTPS address that
+#      clients use (the Service behind your Ingress or gateway) as its Resource
+#      URI, and create the Secret `lumoauth-mcp-credentials`:
+#        kubectl create secret generic lumoauth-mcp-credentials \
+#          --from-literal=org_id=acme --from-literal=server_id=mcp_... \
+#          --from-literal=client_id=... --from-literal=client_secret=...
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -22,7 +37,8 @@ spec:
     spec:
       containers:
         - name: lumoauth-proxy
-          image: ghcr.io/lumoauth/lumoauth-mcp:1.0.0
+          # Built from this repository's Dockerfile (see step 1 above).
+          image: registry.example.com/lumoauth-mcp:1.4.0
           args:
             - secure
             - --upstream=http://127.0.0.1:8000/mcp
@@ -53,6 +69,8 @@ spec:
                 secretKeyRef:
                   name: lumoauth-mcp-credentials
                   key: client_secret
+          # /healthz is forwarded to the upstream without a token (--public),
+          # so the probes also check the MCP server behind the sidecar.
           readinessProbe:
             httpGet:
               path: /healthz
@@ -68,11 +86,12 @@ spec:
           securityContext:
             runAsNonRoot: true
             runAsUser: 65532
-            readinessProbe: null
             allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
         - name: mcp-upstream
+          # Your MCP server. It must answer GET /healthz on 127.0.0.1:8000.
           image: example/internal-mcp-server:latest
           env:
             - name: HOST

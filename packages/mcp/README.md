@@ -112,14 +112,24 @@ Your server now rejects calls without a token. The `401` tells MCP clients where
 
 ### 4. Sign in from a client
 
-First, create an application for the client in the portal:
+Claude Code identifies itself with its [Client ID Metadata Document](https://docs.lumoauth.dev/mcp/client-id-metadata-documents), so you register nothing for it:
+
+```bash
+claude mcp add --transport http invoices http://localhost:3000/mcp
+
+claude mcp login invoices
+```
+
+LumoAuth reads Claude Code's metadata document when you sign in. This works while **Client ID metadata documents (CIMD)** is on for your organization, which is the default (**Security → Sign-in settings → Platform security**).
+
+A client without a metadata document needs an application, and so does every client when your organization has CIMD off:
 
 1. Open **Applications**, click **New application** and choose **Single-page or mobile app**.
 2. Set **Application name** to `Local MCP client` and **Redirect URI** to `http://localhost:8765/callback`.
 3. Click **Create application** and copy the **Client ID**.
 4. On the **Configuration** tab, set **Scopes** to `openid profile email offline_access mcp:read`. Click **Save configuration**.
 
-Then connect Claude Code, with your client ID:
+Then give the client that client ID. For Claude Code:
 
 ```bash
 claude mcp add --transport http \
@@ -218,6 +228,7 @@ app.post('/mcp', auth.protect(), (req, res) => mcp(req, res, req.body));
 | `clientId` | The OAuth client (RFC 9068 `client_id`) |
 | `dpopJkt` | The key thumbprint of a DPoP-bound token |
 | `isJit`, `authorizationDetails` | `true` when the caller holds a Just-in-Time (RFC 9396) approval, and its granted details |
+| `jitTokenError` | Why the request's `X-LumoAuth-Jit-Token` was not accepted, when it was sent and refused |
 | `traceparent`, `traceId` | Validated W3C `traceparent` header and 32-character trace ID of the request |
 | `claims` | All verified claims |
 
@@ -252,7 +263,19 @@ The options:
 - `hideJitUntilGranted`: when `true`, `tools/list` also hides tools whose `jit` requirement is not yet met (default `false` so agents can discover the tool and trigger step-up on `tools/call`).
 - `allowUnauthenticated: true`: run the tool on a request without auth info, as on stdio. By default, such a call is rejected.
 
-A rejected call becomes an error result that the model can read. With SDK v2, `scopeChallenge: auth.scopeChallenge('invoices:refund')` on `registerTool` turns a missing scope into a `403 insufficient_scope` step-up instead. The client can then ask the user for the scope.
+A rejected call becomes an error result that the model can read. An MCP client cannot step up from an error result: the MCP specification (Scope Challenge Handling) asks for an HTTP `403` with `WWW-Authenticate: Bearer error="insufficient_scope"`, and the client then asks the user for more scopes. To answer a missing scope that way:
+
+- **SDK v2:** `scopeChallenge: auth.scopeChallenge('invoices:read', 'invoices:refund')` on `registerTool`.
+- **SDK v1:** the SDK has no per-tool challenge, so give the same scopes to the middleware: `auth.protect({ toolScopes: { refund: ['invoices:refund'] } })` (after `express.json()`), or `auth.gate(request, { toolScopes })` in a fetch handler. A `tools/call` of `refund` without the scope then gets `403` before the MCP SDK sees it. The challenge's `scope` names the scopes of a first token (`requiredScopes`, else the server's basic scopes) and the tool's scopes, because some clients ask for exactly the challenge's scopes.
+
+```ts
+app.use(express.json());
+app.post('/mcp', auth.protect({ toolScopes: { refund: ['invoices:refund'] } }), async (req, res) => {
+    // ... create the McpServer, register the tools, connect the transport
+});
+```
+
+The tool stays in `tools/list`, so the client can find it and step up. Scopes given to `secureTools()` or `guard()` hide the tool from `tools/list` instead.
 
 Add a new scope in two places: the server's **Scopes**, and the **Scopes** of each application that may ask for it.
 
@@ -280,6 +303,8 @@ Decisions are cached for 30 seconds (`toolDecisionTtl`). When LumoAuth cannot be
 ## Step-up approval for sensitive tools (JIT)
 
 **Why it is useful:** Some tools—such as initiating a wire transfer, issuing a large refund, or mutating production data—are too risky for an AI agent to execute with a standing token alone. With Just-in-Time (JIT) authorization (RFC 9396 Rich Authorization Requests), your tool requires a short-lived, task-bound approval. When an agent calls the tool without one, `@lumoauth/mcp` rejects the call with an `insufficient_authorization_details` error containing the exact `authorization_details_hint` so the agent can ask a human for approval (for example, via Slack or mobile push) and retry.
+
+The hint is one `authorization_details` object, the shape that `POST /jit/request` takes. The error carries it in `authorization_details_hint`, in the `Insufficient-Authorization-Details` value (base64 JSON) and in its text (`authorization_details_hint={…}`). When more than one approval is missing, the hint names the first one; the agent asks for it, calls again, and gets the next one.
 
 ### Requiring JIT approval on a tool
 
@@ -311,11 +336,38 @@ server.registerTool(
 );
 ```
 
+When the approval depends on the call's arguments, such as one invoice, check it in the handler with `ensureJit()`. The tool stays in `tools/list`, and a call without the approval gets the hint:
+
+```ts
+import { ensureJit } from '@lumoauth/mcp';
+
+server.registerTool('refund', { inputSchema: { invoice_id: z.string() } }, async ({ invoice_id }, extra) => {
+    ensureJit(extra, 'refund', { type: 'payment_initiation', actions: ['refund'], identifier: invoice_id });
+    return { content: [{ type: 'text', text: `Refunded ${invoice_id}` }] };
+});
+```
+
 ### How clients send a JIT token
 
-A client can present its JIT approval in two ways:
-1. Directly inside the MCP access token (`authorization_details` or `permissions.authorization_details`).
-2. Alongside its normal MCP token in the `X-LumoAuth-Jit-Token` HTTP header. `@lumoauth/mcp` verifies the JIT token against your organization's JWKS and issuer, confirms that its `sub` matches the MCP caller (`caller.sub` or `caller.actor`), and merges its `authorization_details` into `caller.authorizationDetails`.
+The agent asks LumoAuth for the approval (`POST /jit/request`), a person approves it, and the agent gets the JIT token (`POST /jit/request/{id}/token`, `agent.jit.getToken()` in `@lumoauth/agent`). It sends that token with its normal MCP access token, in the `X-LumoAuth-Jit-Token` header:
+
+```http
+Authorization: Bearer <MCP access token>
+X-LumoAuth-Jit-Token: <JIT token>
+```
+
+`@lumoauth/mcp` accepts the JIT token only when all of these are true:
+
+- It is a JWT with `typ: JWT`, signed with a key of your organization (RS*, PS* or ES*).
+- Its `iss` is your organization's issuer, and its `aud` is your organization's slug. Set `LUMOAUTH_ORG_ID` when you configure only the issuer of a custom domain.
+- It has `jit: true` and has not expired.
+- It belongs to the caller: its `sub` is the caller's `sub`, and the agent that it names (`permissions.agent_id`) is the caller's agent (`act.sub` of a delegated token, else `sub`).
+
+Then its `permissions.authorization_details` are added to `caller.authorizationDetails`, and `caller.isJit` is `true`. A JIT token that fails a check is ignored. The tool's JIT check then refuses the call, and its error ends with the reason, for example `The X-LumoAuth-Jit-Token header was not accepted: the JIT token has expired.` The JIT token never reaches an upstream server: `lumoauth secure` and `lumoauth ext-authz` remove the header.
+
+The package checks the token locally. LumoAuth can revoke a JIT token before it expires, for example when the agent completes its task. A JIT token lives 15 minutes at most. For an action with consequences, also ask [token introspection](https://docs.lumoauth.dev/agents/jit#validate-a-jit-token-in-your-api) in the handler.
+
+`caller.authorizationDetails` also reads `authorization_details` from the MCP access token itself. LumoAuth does not issue MCP access tokens with them today, so the header is the way to send an approval.
 
 ## Calling third-party APIs with Token Vault
 
@@ -323,7 +375,18 @@ A client can present its JIT approval in two ways:
 
 ### Fetching a token with `auth.vaultToken()`
 
-Set `LUMOAUTH_AGENT_TOKEN` (or `LUMOAUTH_MCP_CLIENT_ID` and `LUMOAUTH_MCP_CLIENT_SECRET`), then call `await auth.vaultToken(connectionId, extra)` inside your tool handler:
+LumoAuth gives vault tokens to agents only. So your MCP server acts as an agent of your organization:
+
+1. Open **AI Agents → Agents**, click **Register agent**, and choose the identity type **Client ID and secret**. Copy the agent's client ID (`agt_…`) and secret. For connections where each user links an account, switch on **May act on behalf of users**. Each user then allows this agent on their linked account.
+2. On the connection, under **Agent access**, select this agent.
+3. Give the server the agent's credentials, in one of these ways:
+   - `AGENT_CLIENT_ID` and `AGENT_CLIENT_SECRET` (or `agentClientId` / `agentClientSecret`): the package asks for the agent's token and renews it before it expires. These are the same variables as in `@lumoauth/agent`.
+   - `agentTokenProvider: () => agent.getAccessToken()`, with a `LumoAgent` of your own (for example one with DPoP keys).
+   - `LUMOAUTH_AGENT_TOKEN` (or `agentToken`): a fixed credential, such as the agent's `agk_` API key. An access token in this variable stops working when it expires.
+
+The server's own client (`LUMOAUTH_MCP_CLIENT_ID`) is for the per-tool policy and cannot fetch vault tokens. A token narrowed with `scope` cannot either: the package asks for the agent's token without `scope`.
+
+Then call `await auth.vaultToken(connectionId, extra)` inside your tool handler:
 
 ```ts
 server.registerTool(
@@ -374,8 +437,10 @@ Returned `VaultToken` objects are cached in memory until 30 seconds before `expi
 | `resource` | `LUMOAUTH_MCP_RESOURCE` | from the registration |
 | `lumoauthUrl` | `LUMOAUTH_URL` | `https://app.lumoauth.dev` |
 | `issuer` | `LUMOAUTH_ISSUER` | `{lumoauthUrl}/orgs/{orgId}/api/v1` (set it for a custom domain) |
-| `clientId`, `clientSecret` | `LUMOAUTH_MCP_CLIENT_ID`, `LUMOAUTH_MCP_CLIENT_SECRET` | for the per-tool policy and `vaultToken()` |
-| `agentToken` | `LUMOAUTH_AGENT_TOKEN` | agent bearer token for `vaultToken()` (optional when client credentials are set) |
+| `clientId`, `clientSecret` | `LUMOAUTH_MCP_CLIENT_ID`, `LUMOAUTH_MCP_CLIENT_SECRET` | the server's own client, for the per-tool policy |
+| `agentClientId`, `agentClientSecret` | `AGENT_CLIENT_ID`, `AGENT_CLIENT_SECRET` | the agent that the server acts as for `vaultToken()`; its token is renewed |
+| `agentTokenProvider` | | a function that returns a current agent token, for `vaultToken()` |
+| `agentToken` | `LUMOAUTH_AGENT_TOKEN` | a fixed agent credential (`agk_` key) for `vaultToken()` |
 | `vaultTokenTtl` | | seconds to cache a Token Vault token (default `60`; `0` disables) |
 | `requiredScopes` | | none |
 | `scopesSupported` | | the registration's basic scopes |
@@ -396,7 +461,7 @@ Returned `VaultToken` objects are cached in memory until 30 seconds before `expi
 | `Protected resource … does not match expected …` | The client connects to a URL that differs from the Resource URI. `localhost` and `127.0.0.1` count as different. | Use the Resource URI exactly. |
 | `invalid_dpop_proof` or `DPoP proof required` | **Require DPoP** is on and the client sends no proof. | Switch it off, then restart the server. |
 | `invalid_scope` … `not allowed for this client` | The application does not allow a scope that the client asks for. | Add the scope to the application's **Scopes**. Many clients add `offline_access` on their own. |
-| `Invalid Redirect URL` on a LumoAuth page | The client's redirect URI is not registered. LumoAuth accepts a changing port only on `127.0.0.1` and `[::1]`, not on `localhost`. | Create an application with the exact URI, and give the client a fixed callback port. |
+| `Invalid Redirect URL` on a LumoAuth page | The client's redirect URI is not registered. A changing port is accepted on `127.0.0.1` and `[::1]`, and on `http://localhost` for a public application (**Single-page or mobile app**, or a metadata-document client such as Claude Code). The host and path must be the registered ones: `localhost` and `127.0.0.1` count as different. A confidential application needs the exact port on `localhost`. | Register the URI that the client uses (for example `http://localhost/callback`) on a public application, or give the client a fixed callback port. |
 | `Dynamic client registration is not enabled` | The client tried to register itself, which is off by default. | Give the client a client ID, as in [step 4](#4-sign-in-from-a-client). |
 | The list of tools is empty | The per-tool policy is on and the caller has no grant. | See [LumoAuth's per-tool policy](#lumoauths-per-tool-policy). |
 | A registration change has no effect | The package reads the registration once. | Restart the server. |

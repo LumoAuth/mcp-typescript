@@ -9,7 +9,18 @@ import { McpServer as McpServerV2, createMcpHandler } from '@modelcontextprotoco
 import { DpopProofSigner } from '@lumoauth/agent';
 import * as z from 'zod';
 import { getCaller, lumoAuth, parseTraceparent } from '../dist/index.mjs';
-import { ISSUER, METADATA_URL, RESOURCE, SERVER_ID, fakeLumoAuth, initialize, makeToken, registrationDocument } from './helpers.mjs';
+import {
+    AGENT,
+    ISSUER,
+    METADATA_URL,
+    RESOURCE,
+    SERVER_ID,
+    fakeLumoAuth,
+    initialize,
+    makeJitToken,
+    makeToken,
+    registrationDocument,
+} from './helpers.mjs';
 
 const HEADERS = {
     'content-type': 'application/json',
@@ -35,7 +46,7 @@ const textOf = (body) => body.result?.content?.[0]?.text;
 const toolNames = (body) => body.result.tools.map((t) => t.name).sort();
 
 function makeAuth(fake, extra = {}) {
-    return lumoAuth({ issuer: ISSUER, serverId: SERVER_ID, orgId: 'acme', lumoauthUrl: 'https://app.lumoauth.dev', fetch: fake.fetch, clientId: 'srv', clientSecret: 'shh', env: {}, ...extra });
+    return lumoAuth({ issuer: ISSUER, serverId: SERVER_ID, orgId: 'acme', lumoauthUrl: 'https://app.lumoauth.dev', fetch: fake.fetch, clientId: 'srv', clientSecret: 'shh', agentClientId: AGENT.clientId, agentClientSecret: AGENT.clientSecret, env: {}, ...extra });
 }
 
 // ── SDK v1: Express + StreamableHTTPServerTransport ─────────────────
@@ -183,23 +194,27 @@ describe('MCP SDK v1 (Express)', () => {
         assert.match(textOf(denied), /payment_initiation/);
         assert.match(textOf(denied), /authorization_details_hint/);
 
-        // 2. Allowed when X-LumoAuth-Jit-Token carries matching permissions.authorization_details
-        const jitToken = makeToken({
-            sub: 'user-123',
-            aud: ISSUER,
-            jit: true,
-            permissions: {
-                jit_request_id: 'jit_req_99',
-                authorization_details: [{ type: 'payment_initiation', actions: ['wire'] }],
-            },
-        });
+        // 2. Allowed when X-LumoAuth-Jit-Token is the JIT token that LumoAuth
+        //    issued for this caller (an agent acting for user-123).
+        const jitToken = makeJitToken({ sub: 'user-123', permissions: { act: { sub: 'agent_agt_42' } } });
+        const delegated = `Bearer ${makeToken({ sub: 'user-123', act: { sub: 'agent_agt_42' } })}`;
         const allowed = await rpcBody(
+            await post(callTool('wireTransfer', { amount: 5000 }), {
+                authorization: delegated,
+                'x-lumoauth-jit-token': jitToken,
+            }),
+        );
+        assert.equal(textOf(allowed), 'wired 5000');
+
+        // 3. The same approval sent by another caller is refused, and the error says why.
+        const other = await rpcBody(
             await post(callTool('wireTransfer', { amount: 5000 }), {
                 authorization: `Bearer ${makeToken({ sub: 'user-123' })}`,
                 'x-lumoauth-jit-token': jitToken,
             }),
         );
-        assert.equal(textOf(allowed), 'wired 5000');
+        assert.equal(other.result.isError, true);
+        assert.match(textOf(other), /X-LumoAuth-Jit-Token header was not accepted: the JIT token was issued to another caller/);
     });
 
     test('Token Vault helper resolves user_id for delegated callers and propagates W3C traceparent', async () => {
@@ -305,5 +320,89 @@ describe('MCP SDK v2 (createMcpHandler)', () => {
         const response = await post(listTools, { authorization: `Bearer ${makeToken()}` });
         assert.equal(response.status, 200);
         assert.deepEqual(toolNames(await rpcBody(response)), ['refund', 'whoami']);
+    });
+});
+
+// ── SDK v1: a per-tool scope step-up through protect({ toolScopes }) ──
+
+describe('MCP SDK v1: 403 insufficient_scope step-up for a tool (toolScopes)', () => {
+    const fake = fakeLumoAuth();
+    const auth = lumoAuth({ issuer: ISSUER, serverId: SERVER_ID, orgId: 'acme', fetch: fake.fetch, env: {} });
+    const toolScopes = { refund: ['invoices:refund'] };
+    let base;
+    let listener;
+
+    before(async () => {
+        const app = express();
+        app.use(express.json());
+        app.use(auth.router());
+        app.post('/mcp', auth.protect({ toolScopes }), async (req, res) => {
+            const server = new McpServerV1({ name: 'invoices', version: '1.0.0' });
+            auth.secureTools(server, { scopes: toolScopes, policy: false });
+            server.registerTool('refund', { inputSchema: { invoiceId: z.string() } }, async ({ invoiceId }) => ({
+                content: [{ type: 'text', text: `refunded ${invoiceId}` }],
+            }));
+            const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
+            res.on('close', () => {
+                transport.close();
+                server.close();
+            });
+            await server.connect(transport);
+            await transport.handleRequest(req, res, req.body);
+        });
+        await new Promise((resolve) => {
+            listener = app.listen(0, '127.0.0.1', resolve);
+        });
+        base = `http://127.0.0.1:${listener.address().port}`;
+    });
+    after(() => listener.close());
+
+    const post = (body, token) =>
+        fetch(`${base}/mcp`, { method: 'POST', headers: { ...HEADERS, authorization: `Bearer ${token}` }, body: JSON.stringify(body) });
+    const challengeOf = (response) => response.headers.get('www-authenticate');
+
+    test('a call without the tool scope gets 403 with every scope the operation needs', async () => {
+        const response = await post(callTool('refund', { invoiceId: 'inv_1' }), makeToken());
+        assert.equal(response.status, 403);
+        assert.equal(
+            challengeOf(response),
+            `Bearer error="insufficient_scope", error_description="Tool 'refund' needs the scope invoices:refund", ` +
+                `scope="mcp:read invoices:refund", resource_metadata="${METADATA_URL}"`,
+        );
+        assert.equal((await response.json()).error, 'insufficient_scope');
+    });
+
+    test('a batch with the call is refused too; other requests pass', async () => {
+        assert.equal((await post([callTool('refund', { invoiceId: 'inv_1' })], makeToken())).status, 403);
+        assert.equal((await post(listTools, makeToken())).status, 200);
+    });
+
+    test('with the scope (or a covering wildcard), the call runs', async () => {
+        for (const scope of ['mcp:read invoices:refund', 'mcp:read invoices:*']) {
+            const response = await post(callTool('refund', { invoiceId: 'inv_1' }), makeToken({ scope }));
+            assert.equal(response.status, 200);
+            assert.equal(textOf(await rpcBody(response)), 'refunded inv_1');
+        }
+    });
+
+    test('fetch handlers: gate(request, { toolScopes }) answers the same 403 and leaves the body readable', async () => {
+        const request = new Request(`${RESOURCE}`, {
+            method: 'POST',
+            headers: { ...HEADERS, authorization: `Bearer ${makeToken()}` },
+            body: JSON.stringify(callTool('refund', { invoiceId: 'inv_1' })),
+        });
+        const answer = await auth.gate(request, { toolScopes });
+        assert.ok(answer instanceof Response);
+        assert.equal(answer.status, 403);
+        assert.match(answer.headers.get('www-authenticate'), /error="insufficient_scope".*scope="mcp:read invoices:refund"/);
+
+        const allowed = new Request(`${RESOURCE}`, {
+            method: 'POST',
+            headers: { ...HEADERS, authorization: `Bearer ${makeToken({ scope: 'mcp:read invoices:refund' })}` },
+            body: JSON.stringify(callTool('refund', { invoiceId: 'inv_1' })),
+        });
+        const info = await auth.gate(allowed, { toolScopes });
+        assert.ok(!(info instanceof Response));
+        assert.equal((await allowed.json()).params.name, 'refund');
     });
 });

@@ -26,12 +26,20 @@ export {
     parseTraceparent,
     type LumoMcpAuthOptions,
     type LumoAuthInfo,
+    type ProtectOptions,
     type LumoCaller,
     type ResolvedConfig,
     type IncomingRequestLike,
     type HeadersLike,
 } from './auth';
 export { LumoAuthChallenge, type SimpleResponse } from './challenge';
+export {
+    JitTokenError,
+    verifyJitToken,
+    type JitTokenErrorCode,
+    type VerifiedJitToken,
+    type VerifyJitTokenOptions,
+} from './jit';
 export { challengeResponse, discoveryFetchResponse, fetchGate } from './fetch';
 export {
     discoveryMiddleware,
@@ -66,6 +74,7 @@ export {
     VaultClient,
     authorizationDetailCovered,
     checkToolAccess,
+    ensureJit,
     getAuthInfo,
     getCaller,
     guardHandler,

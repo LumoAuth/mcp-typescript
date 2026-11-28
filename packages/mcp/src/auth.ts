@@ -12,6 +12,7 @@ import {
 import { LumoAuthConfigError, LumoAuthNetworkError } from '@lumoauth/shared';
 import { LumoAuthChallenge, type SimpleResponse } from './challenge';
 import { discoveryFetchResponse, fetchGate } from './fetch';
+import { JitTokenError, orgIdFromIssuer, verifyJitToken } from './jit';
 import { discoveryMiddleware, protectMiddleware, type NodeMiddleware } from './node';
 import { DEFAULT_DPOP_ALGS, fetchRegistration, registrationFromMetadata, type Registration } from './registration';
 import { matchingAudiences, originOf, protectedResourceMetadataUrl, sameResource } from './resource';
@@ -98,8 +99,22 @@ export interface LumoMcpAuthOptions {
     clientId?: string;
     /** Env: `LUMOAUTH_MCP_CLIENT_SECRET`. */
     clientSecret?: string;
-    /** Agent bearer token for Token Vault access (`LUMOAUTH_AGENT_TOKEN`). */
+    /**
+     * Token Vault: LumoAuth hands out vault tokens to agents only, so this
+     * server acts as an agent. One of the next three: a fixed agent
+     * credential, such as an `agk_` key (`LUMOAUTH_AGENT_TOKEN`).
+     */
     agentToken?: string;
+    /** Token Vault: a function that returns a current agent access token (for example `() => agent.getAccessToken()`). */
+    agentTokenProvider?: () => string | Promise<string>;
+    /**
+     * Token Vault: the agent's client ID (`agt_…`, env `AGENT_CLIENT_ID`).
+     * With `agentClientSecret`, the package gets the agent's token with the
+     * client-credentials grant and renews it.
+     */
+    agentClientId?: string;
+    /** Token Vault: the agent's client secret (env `AGENT_CLIENT_SECRET`). */
+    agentClientSecret?: string;
     /** Seconds to cache a Token Vault access token. Default 60; 0 disables. */
     vaultTokenTtl?: number;
     /** The registration to use instead of fetching it (tests, offline). */
@@ -120,6 +135,14 @@ export interface LumoMcpAuthOptions {
     toolDecisionTtl?: number;
     /** Environment to read (default `process.env`). */
     env?: Record<string, string | undefined>;
+}
+
+/** Options of `protect()` and `gate()`. */
+export interface ProtectOptions {
+    /** Scopes every request must carry (default: the `requiredScopes` of the auth). */
+    requiredScopes?: string[];
+    /** `{ tool: [scopes] }`: a `tools/call` without them gets `403 insufficient_scope`. */
+    toolScopes?: Record<string, string[]>;
 }
 
 /** The verified caller of a request. */
@@ -146,6 +169,8 @@ export interface LumoCaller {
     isJit: boolean;
     /** RFC 9396 Rich Authorization Requests details granted to this caller. */
     authorizationDetails: AuthorizationDetail[];
+    /** Why the request's `X-LumoAuth-Jit-Token` was not accepted, when it was sent and refused. */
+    jitTokenError?: string;
     /** Validated W3C `traceparent` header from the request, if present. */
     traceparent?: string;
     /** 32-hex W3C trace ID extracted from `traceparent` or token claims. */
@@ -250,7 +275,13 @@ function extractAuthorizationDetails(claims: AccessTokenClaims): AuthorizationDe
 function toCaller(
     claims: AccessTokenClaims,
     scopes: string[],
-    extra?: { traceparent?: string; traceId?: string; jitDetails?: AuthorizationDetail[]; isJit?: boolean },
+    extra?: {
+        traceparent?: string;
+        traceId?: string;
+        jitDetails?: AuthorizationDetail[];
+        isJit?: boolean;
+        jitTokenError?: string;
+    },
 ): LumoCaller {
     const isAgent = claims.is_agent === true;
     const actChain: ActorClaim[] = [];
@@ -290,6 +321,7 @@ function toCaller(
         dpopJkt: typeof claims.cnf?.jkt === 'string' ? claims.cnf.jkt : undefined,
         isJit,
         authorizationDetails: details,
+        jitTokenError: extra?.jitTokenError,
         traceparent: extra?.traceparent,
         traceId: extra?.traceId ?? claimTraceId,
         claims,
@@ -304,6 +336,9 @@ export class LumoMcpAuth {
     readonly clientId: string | undefined;
     readonly clientSecret: string | undefined;
     readonly agentToken: string | undefined;
+    readonly agentTokenProvider: (() => string | Promise<string>) | undefined;
+    readonly agentClientId: string | undefined;
+    readonly agentClientSecret: string | undefined;
 
     private readonly options: LumoMcpAuthOptions;
     private readonly env: Record<string, string | undefined>;
@@ -338,6 +373,10 @@ export class LumoMcpAuth {
         this.clientId = options.clientId ?? (env.LUMOAUTH_MCP_CLIENT_ID || undefined);
         this.clientSecret = options.clientSecret ?? (env.LUMOAUTH_MCP_CLIENT_SECRET || undefined);
         this.agentToken = options.agentToken ?? (env.LUMOAUTH_AGENT_TOKEN || undefined);
+        this.agentTokenProvider = options.agentTokenProvider;
+        // The same variables as the agent SDKs (@lumoauth/agent, lumoauth).
+        this.agentClientId = options.agentClientId ?? (env.AGENT_CLIENT_ID || undefined);
+        this.agentClientSecret = options.agentClientSecret ?? (env.AGENT_CLIENT_SECRET || undefined);
         this.fetchFn = options.fetch ?? globalThis.fetch.bind(globalThis);
         this.jwksCache = new JwksCache(this.fetchFn);
         this.replayCache = options.replayCache ?? new InMemoryDpopReplayCache();
@@ -350,8 +389,14 @@ export class LumoMcpAuth {
         return discoveryMiddleware(this);
     }
 
-    /** Express / `node:http` middleware requiring a valid token; sets `req.auth`. */
-    protect(options: { requiredScopes?: string[] } = {}): NodeMiddleware {
+    /**
+     * Express / `node:http` middleware requiring a valid token; sets `req.auth`.
+     * `toolScopes` (`{ tool: [scopes] }`) answers a `tools/call` without
+     * those scopes with `403 insufficient_scope`, so the client can step up
+     * (SDK v1 has no per-tool challenge of its own). It reads the parsed
+     * JSON body (`express.json()` before it).
+     */
+    protect(options: ProtectOptions = {}): NodeMiddleware {
         return protectMiddleware(this, options);
     }
 
@@ -360,8 +405,12 @@ export class LumoMcpAuth {
         return discoveryFetchResponse(this, request);
     }
 
-    /** Fetch handlers: the verified auth info, or the `Response` to return instead. */
-    gate(request: Request, options: { requiredScopes?: string[] } = {}): Promise<LumoAuthInfo | Response> {
+    /**
+     * Fetch handlers: the verified auth info, or the `Response` to return
+     * instead. `toolScopes` works as in {@link protect} (it reads a clone
+     * of the request body).
+     */
+    gate(request: Request, options: ProtectOptions = {}): Promise<LumoAuthInfo | Response> {
         return fetchGate(this, request, options);
     }
 
@@ -551,29 +600,29 @@ export class LumoMcpAuth {
         const tp = parseTraceparent(headerValue(request.headers, 'traceparent'));
         let jitDetails: AuthorizationDetail[] | undefined;
         let isJit = false;
+        let jitTokenError: string | undefined;
         const jitHeader = headerValue(request.headers, 'x-lumoauth-jit-token')?.trim();
         if (jitHeader) {
+            // The approval of a person, as LumoAuth issues it: a JWT for the
+            // organization, bound to this caller (see ./jit). A token that
+            // fails is ignored; a JIT guard then refuses the tool and says why.
+            const orgId = config.orgId ?? orgIdFromIssuer(config.issuer);
             try {
-                const jitUnverified = decodePayload(jitHeader);
-                const resMatch = matchingAudiences(jitUnverified?.aud, config.resource)[0];
-                const issMatch = matchingAudiences(jitUnverified?.aud, config.issuer)[0];
-                const jitAud = resMatch ?? issMatch ?? config.resource;
-                const jitClaims = await verifyAccessToken(jitHeader, {
+                if (!orgId) {
+                    throw new JitTokenError('set LUMOAUTH_ORG_ID: the organization is the audience of JIT tokens');
+                }
+                const verified = await verifyJitToken(jitHeader, {
                     issuer: config.issuer,
-                    resource: jitAud,
+                    orgId,
+                    caller: claims,
+                    jwksCache: this.jwksCache,
                     fetch: this.fetchFn,
                     clockSkew: this.options.clockSkew,
-                    requireDpop: false,
-                    jwksCache: this.jwksCache,
-                    replayCache: this.replayCache,
                 });
-                const actorSub = typeof claims.act === 'object' && claims.act !== null ? claims.act.sub : undefined;
-                if (jitClaims.sub === claims.sub || (actorSub && jitClaims.sub === actorSub)) {
-                    jitDetails = extractAuthorizationDetails(jitClaims);
-                    isJit = true;
-                }
-            } catch {
-                // Ignore invalid accompanying JIT header; tool-level JIT guard will challenge if needed.
+                jitDetails = verified.authorizationDetails;
+                isJit = true;
+            } catch (error) {
+                jitTokenError = error instanceof JitTokenError ? error.message : 'the JIT token cannot be verified';
             }
         }
         return {
@@ -589,9 +638,43 @@ export class LumoMcpAuth {
                     traceId: tp?.traceId,
                     jitDetails,
                     isJit,
+                    jitTokenError,
                 }),
             },
         };
+    }
+
+    /**
+     * The `403 insufficient_scope` step-up for a JSON-RPC body whose
+     * `tools/call` names a tool of `toolScopes` that the token's scopes do
+     * not cover (a granted `prefix:*` counts), or `undefined`. MCP 2026-07-28
+     * (Scope Challenge Handling): the challenge names every scope that the
+     * operation needs, in one answer: the scopes that a first token is asked
+     * for (`requiredScopes`, else the advertised basic scopes) and the tool's
+     * scopes, because some clients ask for exactly the challenge's scopes.
+     */
+    async toolScopeChallenge(
+        info: LumoAuthInfo,
+        body: unknown,
+        toolScopes: Record<string, string[]>,
+    ): Promise<LumoAuthChallenge | undefined> {
+        for (const message of Array.isArray(body) ? body : [body]) {
+            if (typeof message !== 'object' || message === null) continue;
+            const { method, params } = message as { method?: unknown; params?: { name?: unknown } };
+            if (method !== 'tools/call' || typeof params?.name !== 'string') continue;
+            const required = toolScopes[params.name];
+            if (!required || required.length === 0) continue;
+            const missing = missingScopes(required, info.scopes);
+            if (missing.length === 0) continue;
+            const config = await this.ready();
+            const base = config.requiredScopes.length > 0 ? config.requiredScopes : config.scopesSupported;
+            return this.challenge(config, 403, {
+                error: 'insufficient_scope',
+                description: `Tool '${params.name}' needs the scope ${missing.join(' ')}`,
+                scope: [...new Set([...base, ...required])],
+            });
+        }
+        return undefined;
     }
 
     /** The public URL of a request, for the DPoP `htu` check. */

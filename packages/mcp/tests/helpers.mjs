@@ -32,6 +32,51 @@ export function makeToken(claims = {}, header = {}) {
     return `${head}.${body}.${signature}`;
 }
 
+/**
+ * A JIT token as LumoAuth issues it for an approved request
+ * (`JwtService::generateJitToken`): `typ: JWT`, `aud` = the organization
+ * slug, the approval in `permissions.authorization_details`. Defaults: the
+ * agent `agt_42` on its own.
+ */
+export function makeJitToken({ permissions = {}, ...claims } = {}, header = {}) {
+    const now = Math.floor(Date.now() / 1000);
+    const head = b64({ typ: 'JWT', alg: 'RS256', kid: 'k1', ...header });
+    const body = b64({
+        iss: ISSUER,
+        sub: 'agent_agt_42',
+        aud: 'acme',
+        iat: now - 5,
+        nbf: now - 5,
+        exp: now + 300,
+        jti: `jit-${now}-${counter++}`,
+        jit: true,
+        // `permissions: null` leaves the claim out.
+        permissions:
+            permissions === null
+                ? undefined
+                : {
+                      jit_request_id: 'jit_req_99',
+                      task_id: 'task_1',
+                      agent_id: 'agt_42',
+                      agent_name: 'invoice-agent',
+                      risk_level: 'high',
+                      authorization_details: [{ type: 'payment_initiation', actions: ['wire'] }],
+                      ...permissions,
+                  },
+        task_id: 'task_1',
+        ...claims,
+    });
+    const signature = sign('sha256', Buffer.from(`${head}.${body}`), privateKey).toString('base64url');
+    return `${head}.${body}.${signature}`;
+}
+
+/** The same token signed with another key (a forgery). */
+export function forgeJitToken(claims = {}) {
+    const [head, body] = makeJitToken(claims).split('.');
+    const { privateKey: other } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    return `${head}.${body}.${sign('sha256', Buffer.from(`${head}.${body}`), other).toString('base64url')}`;
+}
+
 export function registrationDocument({ requireDpop = false, scopes = ['mcp:read'] } = {}) {
     const document = {
         resource: RESOURCE,
@@ -48,12 +93,15 @@ export function registrationDocument({ requireDpop = false, scopes = ['mcp:read'
     return document;
 }
 
+/** The agent that the MCP server acts as for Token Vault, in the fake organization. */
+export const AGENT = { clientId: 'agt_vault', clientSecret: 'agent-secret' };
+
 /**
  * `fakeLumoAuth({ allowedTools })` -> { fetch, calls }. `calls` records the
  * tool-authorize requests; `allowedTools` decides them.
  */
 export function fakeLumoAuth({ allowedTools = new Set(), registration = registrationDocument(), failPolicy = false } = {}) {
-    const calls = { authorize: [], token: 0, vault: [] };
+    const calls = { authorize: [], token: 0, agentToken: [], vault: [] };
     const json = (body, status = 200) =>
         new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
     const fetch = async (input, init = {}) => {
@@ -67,8 +115,17 @@ export function fakeLumoAuth({ allowedTools = new Set(), registration = registra
         }
         if (url === `${ISSUER}/.well-known/oauth-protected-resource/mcp/${SERVER_ID}`) return json(registration);
         if (url === `${ISSUER}/oauth/token`) {
-            calls.token += 1;
             const form = new URLSearchParams(String(init.body));
+            // The agent AGENT (agt_vault): LumoAuth refuses scopes that are not
+            // its capabilities (vault:token, mcp:authorize), and gives the full
+            // credential without a scope.
+            if (form.get('client_id') === AGENT.clientId) {
+                if (form.get('client_secret') !== AGENT.clientSecret) return json({ error: 'invalid_client' }, 401);
+                if (form.has('scope')) return json({ error: 'invalid_scope' }, 400);
+                calls.agentToken.push(form.toString());
+                return json({ access_token: `agent-token-${calls.agentToken.length}`, token_type: 'Bearer', expires_in: 3600 });
+            }
+            calls.token += 1;
             if (form.get('client_id') !== 'srv' || form.get('client_secret') !== 'shh') {
                 return json({ error: 'invalid_client' }, 401);
             }
@@ -89,6 +146,10 @@ export function fakeLumoAuth({ allowedTools = new Set(), registration = registra
         const vaultMatch = new RegExp(`^${ISSUER}/agents/me/connections/([^/]+)/token$`).exec(url);
         if (vaultMatch) {
             const headers = new Headers(init.headers);
+            // Agents only: an application token (server-token) is refused, as LumoAuth does.
+            if (!/^Bearer (agent-token-\d+|agk_test)$/.test(headers.get('authorization') ?? '')) {
+                return json({ error: 'invalid_token' }, 401);
+            }
             const body = init.body ? JSON.parse(String(init.body)) : {};
             calls.vault.push({
                 connectionId: vaultMatch[1],

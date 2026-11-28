@@ -5,7 +5,7 @@
  * JSON and Server-Sent Events responses.
  */
 
-import type { AuthorizationDetail } from '@lumoauth/mcp';
+import { InsufficientAuthorizationDetailsError, type AuthorizationDetail } from '@lumoauth/mcp';
 
 export type JsonRpcId = string | number | null;
 
@@ -62,28 +62,29 @@ export function refusedToolResult(id: JsonRpcId, message: string): Record<string
     return { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: message }], isError: true } };
 }
 
-/** A refused `tools/call` due to missing JIT / RFC 9396 `authorization_details`. */
+/**
+ * A refused `tools/call` due to missing JIT / RFC 9396 `authorization_details`.
+ * The hint is ONE object, as LumoAuth's own error and `POST /jit/request` use.
+ */
 export function refusedJitToolResult(
     id: JsonRpcId,
     tool: string,
     requiredDetails: AuthorizationDetail[],
+    jitTokenError?: string,
 ): { body: Record<string, unknown>; headerValue: string } {
-    const hintJson = JSON.stringify(requiredDetails);
-    const headerValue = Buffer.from(hintJson, 'utf8').toString('base64');
-    const types = requiredDetails.map((d) => d.type).join(', ');
-    const message = `Tool '${tool}' requires JIT authorization_details (${types}); authorization_details_hint=${hintJson}`;
+    const refusal = new InsufficientAuthorizationDetailsError(tool, requiredDetails, undefined, jitTokenError);
     return {
-        headerValue,
+        headerValue: refusal.headerValue,
         body: {
             jsonrpc: '2.0',
             id,
             result: {
-                content: [{ type: 'text', text: message }],
+                content: [{ type: 'text', text: refusal.message }],
                 isError: true,
                 _meta: {
                     error: 'insufficient_authorization_details',
-                    authorization_details_hint: requiredDetails,
-                    'Insufficient-Authorization-Details': headerValue,
+                    authorization_details_hint: refusal.hint,
+                    'Insufficient-Authorization-Details': refusal.headerValue,
                 },
             },
         },

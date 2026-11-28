@@ -69,24 +69,43 @@ export class ToolAccessDeniedError extends Error {
 
 /**
  * Raised when a tool requires a task-bound JIT grant (RFC 9396 `authorization_details`).
- * Includes `requiredDetails` (`authorization_details_hint`) and base64 `headerValue`
- * (`Insufficient-Authorization-Details`) so self-escalating agents can request human approval.
+ *
+ * The hint has LumoAuth's shape (docs: agents/jit "Error signaling"): ONE
+ * `authorization_details` object, which is what `POST /jit/request` takes.
+ * `hint` is that object, `headerValue` its base64 JSON
+ * (`Insufficient-Authorization-Details`). When several entries are missing,
+ * the hint is the first one and `requiredDetails` lists them all: the agent
+ * asks for one approval at a time.
  */
 export class InsufficientAuthorizationDetailsError extends ToolAccessDeniedError {
     readonly error = 'insufficient_authorization_details';
+    /** Every missing entry. */
     readonly requiredDetails: AuthorizationDetail[];
+    /** The entry to ask for: `authorization_details_hint`. */
+    readonly hint: AuthorizationDetail;
     readonly headerValue: string;
 
-    constructor(tool: string, requiredDetails: AuthorizationDetail[], message?: string) {
-        const hintJson = JSON.stringify(requiredDetails);
+    /**
+     * @param jitTokenError Why the request's `X-LumoAuth-Jit-Token` was not
+     *   accepted (`caller.jitTokenError`); added to the message.
+     */
+    constructor(tool: string, requiredDetails: AuthorizationDetail[], message?: string, jitTokenError?: string) {
+        const hint = requiredDetails[0] ?? { type: tool };
+        const hintJson = JSON.stringify(hint);
         const headerValue = Buffer.from(hintJson, 'utf8').toString('base64');
         const types = requiredDetails.map((d) => d.type).join(', ');
+        const more =
+            requiredDetails.length > 1 ? ` The hint is the first of ${requiredDetails.length} missing approvals.` : '';
+        const why = jitTokenError ? ` The X-LumoAuth-Jit-Token header was not accepted: ${jitTokenError}.` : '';
         super(
-            message ??
-                `Tool '${tool}' requires JIT authorization_details (${types}); authorization_details_hint=${hintJson}`,
+            (message ??
+                `Tool '${tool}' requires JIT authorization_details (${types}); authorization_details_hint=${hintJson}`) +
+                more +
+                why,
         );
         this.name = 'InsufficientAuthorizationDetailsError';
         this.requiredDetails = requiredDetails;
+        this.hint = hint;
         this.headerValue = headerValue;
     }
 
@@ -94,7 +113,7 @@ export class InsufficientAuthorizationDetailsError extends ToolAccessDeniedError
         return {
             error: this.error,
             error_description: this.message,
-            authorization_details_hint: this.requiredDetails,
+            authorization_details_hint: this.hint,
             'Insufficient-Authorization-Details': this.headerValue,
         };
     }
@@ -192,14 +211,20 @@ export class ServerToken {
                 grant_type: 'client_credentials',
                 client_id: this.clientId,
                 client_secret: this.clientSecret,
-                scope: this.scopes.join(' '),
+                // No scope: LumoAuth grants the client's defaults (for an
+                // agent: all its capabilities, the full credential).
+                ...(this.scopes.length > 0 ? { scope: this.scopes.join(' ') } : {}),
             }).toString(),
         });
         const body = (await response.json().catch(() => ({}))) as { access_token?: unknown; expires_in?: unknown };
         if (!response.ok || typeof body.access_token !== 'string') {
+            const reason = typeof (body as { error?: unknown }).error === 'string' ? `: ${(body as { error: string }).error}` : '';
             throw new LumoAuthConfigError(
-                `LumoAuth refused the MCP server's client credentials (HTTP ${response.status}). Check ` +
-                    'LUMOAUTH_MCP_CLIENT_ID / LUMOAUTH_MCP_CLIENT_SECRET and that the client has the mcp:authorize scope.',
+                this.scopes.length === 0
+                    ? `LumoAuth refused the agent credentials for Token Vault (HTTP ${response.status}${reason}). ` +
+                          'Check AGENT_CLIENT_ID / AGENT_CLIENT_SECRET: the client ID and secret of an agent (agt_…).'
+                    : `LumoAuth refused the MCP server's client credentials (HTTP ${response.status}${reason}). Check ` +
+                          'LUMOAUTH_MCP_CLIENT_ID / LUMOAUTH_MCP_CLIENT_SECRET and that the client has the mcp:authorize scope.',
             );
         }
         const lifetime = typeof body.expires_in === 'number' ? body.expires_in : 300;
@@ -364,9 +389,19 @@ export class VaultClient {
     private readonly fetchFn: typeof globalThis.fetch;
     private readonly ttlMs: number;
     private readonly staticToken: string | undefined;
+    private readonly tokenProvider: (() => string | Promise<string>) | undefined;
     private readonly serverToken: ServerToken | undefined;
     private readonly cache = new Map<string, { token: VaultToken; until: number }>();
 
+    /**
+     * LumoAuth gives vault tokens to agents only, and only to the agent's
+     * full credential (a token narrowed with `scope` is refused). So the
+     * server acts as an agent: a token provider, a fixed agent token (`agk_`
+     * key), or the agent's client credentials (token without `scope`,
+     * renewed before it expires). The server's own MCP client
+     * (`LUMOAUTH_MCP_CLIENT_ID`) is for the per-tool policy and cannot
+     * fetch vault tokens.
+     */
     constructor(
         auth: LumoMcpAuth,
         fetchFn: typeof globalThis.fetch,
@@ -375,20 +410,23 @@ export class VaultClient {
         this.issuer = auth.issuer;
         this.fetchFn = fetchFn;
         this.ttlMs = (options.cacheTtl ?? 60) * 1000;
-        if (auth.agentToken) {
+        if (auth.agentTokenProvider) {
+            this.tokenProvider = auth.agentTokenProvider;
+        } else if (auth.agentToken) {
             this.staticToken = auth.agentToken;
-        } else if (auth.clientId && auth.clientSecret) {
+        } else if (auth.agentClientId && auth.agentClientSecret) {
             this.serverToken = new ServerToken(
                 `${auth.issuer}/oauth/token`,
-                auth.clientId,
-                auth.clientSecret,
+                auth.agentClientId,
+                auth.agentClientSecret,
                 fetchFn,
-                ['vault:token', MCP_AUTHORIZE_SCOPE],
+                [],
             );
         } else {
             throw new LumoAuthConfigError(
-                'Token Vault access requires an agent token (agentToken or LUMOAUTH_AGENT_TOKEN) or ' +
-                    'MCP client credentials (LUMOAUTH_MCP_CLIENT_ID and LUMOAUTH_MCP_CLIENT_SECRET).',
+                'Token Vault gives tokens to agents only: set AGENT_CLIENT_ID and AGENT_CLIENT_SECRET (the agent ' +
+                    'that this server acts as), or LUMOAUTH_AGENT_TOKEN, or pass agentTokenProvider. The MCP client ' +
+                    'credentials (LUMOAUTH_MCP_CLIENT_ID) are for the per-tool policy only.',
             );
         }
     }
@@ -479,7 +517,9 @@ export class VaultClient {
         traceparent?: string,
     ): Promise<unknown> {
         for (const attempt of [0, 1]) {
-            const bearer = this.staticToken ?? (await this.serverToken!.get());
+            const bearer = this.tokenProvider
+                ? await this.tokenProvider()
+                : (this.staticToken ?? (await this.serverToken!.get()));
             const headers: Record<string, string> = {
                 Authorization: `Bearer ${bearer}`,
                 Accept: 'application/json',
@@ -571,8 +611,33 @@ function checkLocalAccess(
         const required = normalizeAuthorizationDetails(options.jit);
         const missing = missingAuthorizationDetails(required, caller.authorizationDetails);
         if (missing.length > 0) {
-            throw new InsufficientAuthorizationDetailsError(tool, missing);
+            throw new InsufficientAuthorizationDetailsError(tool, missing, undefined, caller.jitTokenError);
         }
+    }
+}
+
+/**
+ * Inside a tool handler: refuse the call unless the caller holds an approval
+ * (JIT `authorization_details`) that covers `required`. Use it when the
+ * approval depends on the call's arguments, e.g.
+ * `ensureJit(extra, 'refund', { type: 'payment_initiation', actions: ['refund'], identifier: invoiceId })`.
+ * Throws {@link InsufficientAuthorizationDetailsError}.
+ */
+export function ensureJit(
+    extraOrCtxOrCaller: unknown,
+    tool: string,
+    required: string | AuthorizationDetail | AuthorizationDetail[],
+): void {
+    const caller =
+        getCaller(extraOrCtxOrCaller) ??
+        (typeof extraOrCtxOrCaller === 'object' && extraOrCtxOrCaller !== null && 'authorizationDetails' in extraOrCtxOrCaller
+            ? (extraOrCtxOrCaller as LumoCaller)
+            : undefined);
+    const details = normalizeAuthorizationDetails(required);
+    if (!caller) throw new InsufficientAuthorizationDetailsError(tool, details);
+    const missing = missingAuthorizationDetails(details, caller.authorizationDetails);
+    if (missing.length > 0) {
+        throw new InsufficientAuthorizationDetailsError(tool, missing, undefined, caller.jitTokenError);
     }
 }
 

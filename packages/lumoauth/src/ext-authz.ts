@@ -25,7 +25,32 @@ import { inspect, refusedJitToolResult, refusedToolResult } from './jsonrpc';
  * - Returns `200 OK` with verified `X-LumoAuth-*` identity headers (and
  *   optional `X-LumoAuth-Vault-<Slug>-Token` headers) for Envoy to inject
  *   into the upstream MCP server request.
+ *
+ * Envoy replaces the headers that an answer sets and passes every other
+ * client header on. So each `200 OK` also lists, in
+ * `x-envoy-auth-headers-to-remove`, every `X-LumoAuth-*` header that it does
+ * not set: the identity headers that do not apply to this caller, the JIT
+ * token, and any other `X-LumoAuth-*` header that the client sent. A client
+ * can never pass for the check service.
  */
+
+/** The identity headers of a `200 OK`. Only the check service may set them. */
+export const IDENTITY_HEADERS = [
+    'x-lumoauth-subject',
+    'x-lumoauth-subject-type',
+    'x-lumoauth-agent-id',
+    'x-lumoauth-actor',
+    'x-lumoauth-client-id',
+    'x-lumoauth-scopes',
+    'x-lumoauth-trace-id',
+    'x-lumoauth-is-jit',
+] as const;
+
+const IDENTITY_PREFIX = 'x-lumoauth-';
+/** Read here, never passed on to the upstream (no token passthrough). */
+const JIT_TOKEN_HEADER = 'x-lumoauth-jit-token';
+/** Envoy removes the request headers named here before it forwards the request. */
+export const ENVOY_HEADERS_TO_REMOVE = 'x-envoy-auth-headers-to-remove';
 
 export interface ExtAuthzOptions {
     auth: LumoMcpAuth;
@@ -42,11 +67,6 @@ export interface ExtAuthzOptions {
     /** Maximum buffered body size in bytes (default 1 MiB). */
     maxBodyBytes?: number;
     log?: (line: string) => void;
-}
-
-function headerOf(req: IncomingMessage, name: string): string | undefined {
-    const value = req.headers[name];
-    return Array.isArray(value) ? value[0] : value;
 }
 
 async function readBody(req: IncomingMessage, limit: number): Promise<Buffer> {
@@ -69,26 +89,55 @@ function writeJson(res: ServerResponse, status: number, body: unknown, headers: 
     res.end(text);
 }
 
+function vaultHeaderName(slug: string): string | undefined {
+    const cleanSlug = slug.trim().toLowerCase().replace(/[^a-z0-9-]/g, '-');
+    return cleanSlug ? `x-lumoauth-vault-${cleanSlug}-token` : undefined;
+}
+
 export function createExtAuthzServer(options: ExtAuthzOptions): Server {
     const { auth } = options;
     const log = options.log ?? ((line: string) => console.error(line));
     const identityHeaders = options.identityHeaders ?? true;
     const publicPaths = options.publicPaths ?? ['/healthz', '/readyz'];
     const maxBody = options.maxBodyBytes ?? 1024 * 1024;
+    const vaultHeaders = Object.keys(options.vaultConnections ?? {})
+        .map(vaultHeaderName)
+        .filter((name): name is string => Boolean(name));
+
+    /**
+     * Answer `200 OK`: set `headers`, and have Envoy remove every other
+     * `X-LumoAuth-*` header, so that only the values of this answer reach
+     * the upstream.
+     */
+    function allow(req: IncomingMessage, res: ServerResponse, headers: Record<string, string>, body?: string): void {
+        const remove = new Set<string>([...IDENTITY_HEADERS, JIT_TOKEN_HEADER, ...vaultHeaders]);
+        for (const name of Object.keys(req.headers)) {
+            const lower = name.toLowerCase();
+            if (lower.startsWith(IDENTITY_PREFIX)) remove.add(lower);
+        }
+        res.statusCode = 200;
+        for (const [name, value] of Object.entries(headers)) {
+            res.setHeader(name, value);
+            remove.delete(name.toLowerCase());
+        }
+        res.setHeader(ENVOY_HEADERS_TO_REMOVE, [...remove].join(','));
+        res.end(body);
+    }
 
     async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
-        const method = headerOf(req, 'x-envoy-original-method') ?? req.method ?? 'GET';
-        const rawPath =
-            headerOf(req, 'x-envoy-original-path') ??
-            headerOf(req, 'x-forwarded-uri') ??
-            req.url ??
-            '/';
+        // Envoy's HTTP check request carries the client's own method and path
+        // (`:method`, `:path` with the query). Headers such as
+        // `x-envoy-original-path` or `x-forwarded-uri` are not set by Envoy
+        // before ext_authz runs, so they could only come from the client:
+        // they never decide the path (a `/healthz` there would skip the token
+        // check) or the DPoP `htm`/`htu`.
+        const method = req.method ?? 'GET';
+        const rawPath = req.url ?? '/';
         const url = new URL(rawPath, 'http://ext-authz.invalid');
 
         // Health checks for the ext_authz container itself or public upstream paths
         if (publicPaths.includes(url.pathname)) {
-            res.statusCode = 200;
-            res.end();
+            allow(req, res, {});
             return;
         }
 
@@ -97,6 +146,10 @@ export function createExtAuthzServer(options: ExtAuthzOptions): Server {
         // directly when Envoy routes /.well-known/* to this cluster.
         const discovery = await auth.discoveryResponse(method, url.pathname);
         if (discovery) {
+            if (discovery.status === 200) {
+                allow(req, res, discovery.headers, discovery.body);
+                return;
+            }
             res.statusCode = discovery.status;
             for (const [k, v] of Object.entries(discovery.headers)) res.setHeader(k, v);
             res.end(discovery.body);
@@ -146,7 +199,7 @@ export function createExtAuthzServer(options: ExtAuthzOptions): Server {
                     const required = normalizeAuthorizationDetails(jitSpec);
                     const missing = missingAuthorizationDetails(required, caller.authorizationDetails);
                     if (missing.length > 0) {
-                        const jitRefusal = refusedJitToolResult(call.id, call.name, missing);
+                        const jitRefusal = refusedJitToolResult(call.id, call.name, missing, caller.jitTokenError);
                         writeJson(res, 403, jitRefusal.body, {
                             'Insufficient-Authorization-Details': jitRefusal.headerValue,
                             'WWW-Authenticate': `Bearer error="insufficient_authorization_details", error_description="JIT step-up required for tool '${call.name}'"`,
@@ -157,29 +210,29 @@ export function createExtAuthzServer(options: ExtAuthzOptions): Server {
             }
         }
 
-        res.statusCode = 200;
+        const upstreamHeaders: Record<string, string> = {};
         if (identityHeaders) {
-            res.setHeader('x-lumoauth-subject', caller.sub);
-            res.setHeader('x-lumoauth-subject-type', caller.isAgent ? 'agent' : 'user');
-            if (caller.agentId) res.setHeader('x-lumoauth-agent-id', caller.agentId);
-            if (caller.actor) res.setHeader('x-lumoauth-actor', caller.actor);
-            if (caller.clientId) res.setHeader('x-lumoauth-client-id', caller.clientId);
-            res.setHeader('x-lumoauth-scopes', caller.scopes.join(' '));
-            if (caller.traceId) res.setHeader('x-lumoauth-trace-id', caller.traceId);
-            if (caller.isJit) res.setHeader('x-lumoauth-is-jit', 'true');
+            upstreamHeaders['x-lumoauth-subject'] = caller.sub;
+            upstreamHeaders['x-lumoauth-subject-type'] = caller.isAgent ? 'agent' : 'user';
+            if (caller.agentId) upstreamHeaders['x-lumoauth-agent-id'] = caller.agentId;
+            if (caller.actor) upstreamHeaders['x-lumoauth-actor'] = caller.actor;
+            if (caller.clientId) upstreamHeaders['x-lumoauth-client-id'] = caller.clientId;
+            upstreamHeaders['x-lumoauth-scopes'] = caller.scopes.join(' ');
+            if (caller.traceId) upstreamHeaders['x-lumoauth-trace-id'] = caller.traceId;
+            if (caller.isJit) upstreamHeaders['x-lumoauth-is-jit'] = 'true';
         }
         if (caller.traceparent) {
-            res.setHeader('traceparent', caller.traceparent);
+            upstreamHeaders.traceparent = caller.traceparent;
         }
         if (options.vaultConnections) {
             for (const [slug, connectionId] of Object.entries(options.vaultConnections)) {
-                const cleanSlug = slug.trim().toLowerCase().replace(/[^a-z0-9-]/g, '-');
-                if (!cleanSlug || !connectionId) continue;
+                const name = vaultHeaderName(slug);
+                if (!name || !connectionId) continue;
                 const vaultToken = await auth.vaultToken(connectionId, caller);
-                res.setHeader(`x-lumoauth-vault-${cleanSlug}-token`, vaultToken.accessToken);
+                upstreamHeaders[name] = vaultToken.accessToken;
             }
         }
-        res.end();
+        allow(req, res, upstreamHeaders);
     }
 
     return createServer((req, res) => {

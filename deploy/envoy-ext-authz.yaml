@@ -1,8 +1,24 @@
-# Envoy HTTP `ext_authz` filter configuration for `npx lumoauth ext-authz`
-# Buffers up to 64 KiB of JSON-RPC request bodies (`with_request_body`) so LumoAuth
-# can enforce per-tool Zanzibar policies and JIT/RAR step-up on `tools/call`,
-# and injects verified `x-lumoauth-*` and `traceparent` headers upstream while
-# stripping client `authorization` and `dpop` headers.
+# Envoy HTTP `ext_authz` filter configuration for `npx lumoauth ext-authz`.
+# Tested with Envoy 1.34.
+#
+#   Envoy listens on        0.0.0.0:8080     the Resource URI of the registration
+#   the check service on    127.0.0.1:9001   npx lumoauth ext-authz --port 9001
+#   the MCP server on       127.0.0.1:8000   it checks no token itself
+#
+# Envoy buffers up to 64 KiB of each JSON-RPC request body (`with_request_body`)
+# so that the check service can apply LumoAuth's per-tool policy and `--jit` on
+# `tools/call`. On `200 OK`, Envoy sets the verified `x-lumoauth-*` and
+# `traceparent` headers of the answer on the upstream request.
+#
+# Only the check service may set `x-lumoauth-*` headers. Two layers make sure
+# that a client cannot send its own:
+#   1. The `header_mutation` filter removes the identity headers that a client
+#      sends, before the check.
+#   2. Envoy passes every client `x-lumoauth-*` header to the check service, and
+#      each `200 OK` names in `x-envoy-auth-headers-to-remove` every one of them
+#      that the answer does not set. Envoy removes those before the upstream.
+# The `authorization`, `dpop` and `x-lumoauth-jit-token` headers never reach
+# the upstream (MCP forbids token passthrough).
 static_resources:
   listeners:
     - name: mcp_listener
@@ -22,6 +38,7 @@ static_resources:
                     - name: mcp_service
                       domains: ["*"]
                       routes:
+                        # The discovery documents come from the check service, with no token.
                         - match:
                             prefix: "/.well-known/"
                           route:
@@ -30,33 +47,55 @@ static_resources:
                             envoy.filters.http.ext_authz:
                               "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute
                               disabled: true
+                        # Everything else goes to the MCP server, without the tokens.
                         - match:
                             prefix: "/"
                           route:
                             cluster: mcp_upstream
-                            request_headers_to_remove:
-                              - "authorization"
-                              - "dpop"
+                          request_headers_to_remove:
+                            - "authorization"
+                            - "dpop"
+                            - "x-lumoauth-jit-token"
                 http_filters:
+                  # Layer 1: remove the identity headers that the client sent.
+                  # With `--vault github=conn_…`, also add
+                  # `- remove: x-lumoauth-vault-github-token`.
+                  - name: envoy.filters.http.header_mutation
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation
+                      mutations:
+                        request_mutations:
+                          - remove: x-lumoauth-subject
+                          - remove: x-lumoauth-subject-type
+                          - remove: x-lumoauth-agent-id
+                          - remove: x-lumoauth-actor
+                          - remove: x-lumoauth-client-id
+                          - remove: x-lumoauth-scopes
+                          - remove: x-lumoauth-trace-id
+                          - remove: x-lumoauth-is-jit
                   - name: envoy.filters.http.ext_authz
                     typed_config:
                       "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthz
+                      # When the check service cannot answer, refuse the request.
+                      failure_mode_allow: false
                       with_request_body:
                         max_request_bytes: 65536
                         allow_partial_message: true
+                      # The request headers that the check service sees.
+                      allowed_headers:
+                        patterns:
+                          - exact: "authorization"
+                          - exact: "dpop"
+                          - exact: "traceparent"
+                          - exact: "content-type"
+                          # The JIT token, and every other `x-lumoauth-*`
+                          # header that the client sent (layer 2).
+                          - prefix: "x-lumoauth-"
                       http_service:
                         server_uri:
                           uri: http://127.0.0.1:9001
                           cluster: lumoauth_ext_authz
                           timeout: 5s
-                        authorization_request:
-                          allowed_headers:
-                            patterns:
-                              - exact: "authorization"
-                              - exact: "dpop"
-                              - exact: "traceparent"
-                              - exact: "x-lumoauth-jit-token"
-                              - exact: "content-type"
                         authorization_response:
                           allowed_upstream_headers:
                             patterns:

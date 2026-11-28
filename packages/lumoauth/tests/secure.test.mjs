@@ -9,8 +9,18 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { DpopProofSigner } from '@lumoauth/agent';
 import { lumoAuth } from '@lumoauth/mcp';
-import { StdioBridge, allowedToolNames, createExtAuthzServer, createSecureProxy } from '../dist/index.mjs';
-import { ISSUER, METADATA_URL, RESOURCE, SERVER_ID, fakeLumoAuth, initialize, makeToken } from '../../mcp/tests/helpers.mjs';
+import { StdioBridge, allowedToolNames, createExtAuthzServer, createSecureProxy, publicRequestUrl } from '../dist/index.mjs';
+import {
+    AGENT,
+    ISSUER,
+    METADATA_URL,
+    RESOURCE,
+    SERVER_ID,
+    fakeLumoAuth,
+    initialize,
+    makeJitToken,
+    makeToken,
+} from '../../mcp/tests/helpers.mjs';
 
 const HEADERS = { 'content-type': 'application/json', accept: 'application/json, text/event-stream' };
 const listTools = { jsonrpc: '2.0', id: 3, method: 'tools/list' };
@@ -80,7 +90,7 @@ async function startUpstream({ json }) {
 }
 
 function makeAuth(fake) {
-    return lumoAuth({ issuer: ISSUER, orgId: 'acme', serverId: SERVER_ID, fetch: fake.fetch, clientId: 'srv', clientSecret: 'shh', env: {} });
+    return lumoAuth({ issuer: ISSUER, orgId: 'acme', serverId: SERVER_ID, fetch: fake.fetch, clientId: 'srv', clientSecret: 'shh', agentClientId: AGENT.clientId, agentClientSecret: AGENT.clientSecret, env: {} });
 }
 
 async function listen(server) {
@@ -163,6 +173,24 @@ describe('secure --upstream (stateful, Server-Sent Events)', () => {
     test('public paths skip authentication', async () => {
         const response = await fetch(`${base}/health`);
         assert.deepEqual(await response.json(), { ok: true });
+    });
+
+    test('identity headers from the client never reach the upstream', async () => {
+        const forged = {
+            'x-lumoauth-subject': 'mallory',
+            'x-lumoauth-actor': 'agent_agt_forged',
+            'x-lumoauth-is-jit': 'true',
+            'x-lumoauth-agent-id': 'agt_forged',
+            'x-lumoauth-vault-github-token': 'forged-vault-token',
+            'x-lumoauth-jit-token': 'not-a-jwt',
+        };
+        const response = await post(initialize, { authorization: alice, ...forged });
+        assert.equal(response.status, 200);
+        const headers = upstream.seen.at(-1).headers;
+        assert.equal(headers['x-lumoauth-subject'], 'alice');
+        for (const name of Object.keys(forged).filter((n) => n !== 'x-lumoauth-subject')) {
+            assert.equal(headers[name], undefined, name);
+        }
     });
 
     test('DPoP-bound tokens: the proof is checked against the public URL', async () => {
@@ -361,6 +389,35 @@ describe('JIT, Vault header injection, traceparent & Envoy ext_authz mode', () =
         assert.equal(lastUpstream.traceparent, tp);
     });
 
+    test('the JIT token that LumoAuth issues is accepted in X-LumoAuth-Jit-Token, and never passed on', async () => {
+        const agent = `Bearer ${makeToken({ sub: 'agent_agt_42', is_agent: true, client_id: 'agt_42' })}`;
+        const jitToken = makeJitToken({ permissions: { authorization_details: [{ type: 'identity_inspection', actions: ['read'] }] } });
+        const call = (base, headers) =>
+            fetch(`${base}/mcp`, {
+                method: 'POST',
+                headers: { ...HEADERS, 'mcp-protocol-version': '2025-11-25', authorization: agent, ...headers },
+                body: JSON.stringify(callTool('whoami')),
+            });
+
+        const proxied = await call(proxyBase, { 'x-lumoauth-jit-token': jitToken });
+        assert.equal(proxied.status, 200);
+        assert.equal((await rpcBody(proxied)).result.isError, undefined);
+        const seen = upstream.seen.at(-1).headers;
+        assert.equal(seen['x-lumoauth-is-jit'], 'true');
+        assert.equal(seen['x-lumoauth-jit-token'], undefined);
+
+        const checked = await call(extBase, { 'x-lumoauth-jit-token': jitToken });
+        assert.equal(checked.status, 200);
+        assert.equal(checked.headers.get('x-lumoauth-is-jit'), 'true');
+        assert.ok(checked.headers.get('x-envoy-auth-headers-to-remove').split(',').includes('x-lumoauth-jit-token'));
+
+        // Another agent cannot use it.
+        const other = `Bearer ${makeToken({ sub: 'agent_agt_7', is_agent: true, client_id: 'agt_7' })}`;
+        const refused = await call(extBase, { authorization: other, 'x-lumoauth-jit-token': jitToken });
+        assert.equal(refused.status, 403);
+        assert.ok(refused.headers.get('insufficient-authorization-details'));
+    });
+
     test('Envoy ext_authz server handles health, discovery, 401 challenge, toolPolicy, JIT, and upstream headers', async () => {
         // 1. Public health check
         assert.equal((await fetch(`${extBase}/healthz`)).status, 200);
@@ -392,7 +449,10 @@ describe('JIT, Vault header injection, traceparent & Envoy ext_authz mode', () =
             body: JSON.stringify(callTool('whoami')),
         });
         assert.equal(deniedJit.status, 403);
-        assert.ok(deniedJit.headers.get('insufficient-authorization-details'));
+        // One object, the shape that LumoAuth and POST /jit/request use.
+        const hint = { type: 'identity_inspection', actions: ['read'] };
+        assert.deepEqual(JSON.parse(Buffer.from(deniedJit.headers.get('insufficient-authorization-details'), 'base64').toString()), hint);
+        assert.deepEqual((await deniedJit.json()).result._meta.authorization_details_hint, hint);
         assert.match(deniedJit.headers.get('www-authenticate'), /insufficient_authorization_details/);
 
         // 6. Allowed -> 200 OK with X-LumoAuth-* and Vault headers for Envoy upstream injection
@@ -418,5 +478,185 @@ describe('JIT, Vault header injection, traceparent & Envoy ext_authz mode', () =
         assert.equal(allowed.headers.get('x-lumoauth-is-jit'), 'true');
         assert.match(allowed.headers.get('x-lumoauth-vault-github-token'), /^vault_tok_conn_gh_prod_/);
         assert.equal(allowed.headers.get('traceparent'), tp);
+    });
+});
+
+describe('Envoy ext_authz mode: client X-LumoAuth-* headers never reach the upstream', () => {
+    const fake = fakeLumoAuth({ allowedTools: new Set(['whoami']) });
+    const forged = {
+        'x-lumoauth-subject': 'mallory',
+        'x-lumoauth-subject-type': 'user',
+        'x-lumoauth-agent-id': 'agt_forged',
+        'x-lumoauth-actor': 'agent_agt_forged',
+        'x-lumoauth-client-id': 'forged-client',
+        'x-lumoauth-scopes': 'admin:*',
+        'x-lumoauth-trace-id': 'ffffffffffffffffffffffffffffffff',
+        'x-lumoauth-is-jit': 'true',
+        'x-lumoauth-vault-github-token': 'forged-vault-token',
+        'x-lumoauth-vault-other-token': 'forged-other-token',
+        'x-lumoauth-jit-token': 'not-a-jwt',
+    };
+    let upstream;
+    let servers = [];
+
+    before(async () => {
+        upstream = await startUpstream({ json: true });
+    });
+    after(() => {
+        for (const server of servers) server.close();
+        upstream.close();
+    });
+
+    async function checkService(options = {}) {
+        const server = createExtAuthzServer({
+            auth: makeAuth(fake),
+            identityHeaders: true,
+            publicPaths: ['/healthz'],
+            vaultConnections: { github: 'conn_gh_prod' },
+            log: () => {},
+            ...options,
+        });
+        servers.push(server);
+        return listen(server);
+    }
+
+    /**
+     * What Envoy does with the answer of the check service: deny on any
+     * status but 200; else set the headers of `allowed_upstream_headers`
+     * (prefix `x-lumoauth-`, `traceparent`), remove those named in
+     * `x-envoy-auth-headers-to-remove`, and pass every other header on.
+     */
+    async function throughEnvoy(checkBase, path, headers, body) {
+        const check = await fetch(`${checkBase}${path}`, { method: 'POST', headers, body });
+        if (check.status !== 200) return check;
+        const forwarded = new Headers(headers);
+        check.headers.forEach((value, name) => {
+            if (name.startsWith('x-lumoauth-') || name === 'traceparent') forwarded.set(name, value);
+        });
+        for (const name of (check.headers.get('x-envoy-auth-headers-to-remove') ?? '').split(',')) {
+            if (name.trim()) forwarded.delete(name.trim());
+        }
+        forwarded.delete('authorization');
+        forwarded.delete('dpop');
+        return fetch(`${new URL(upstream.url).origin}${path}`, { method: 'POST', headers: forwarded, body });
+    }
+
+    const lumoHeaders = (headers) => Object.fromEntries(Object.entries(headers).filter(([name]) => name.startsWith('x-lumoauth-')));
+
+    test('a user: only the values of the check service arrive', async () => {
+        const base = await checkService();
+        const headers = { ...HEADERS, 'mcp-protocol-version': '2025-11-25', authorization: `Bearer ${makeToken({ sub: 'alice' })}`, ...forged };
+        const response = await throughEnvoy(base, '/mcp', headers, JSON.stringify(listTools));
+        assert.equal(response.status, 200);
+        const seen = lumoHeaders(upstream.seen.at(-1).headers);
+        assert.deepEqual(Object.keys(seen).sort(), [
+            'x-lumoauth-client-id',
+            'x-lumoauth-scopes',
+            'x-lumoauth-subject',
+            'x-lumoauth-subject-type',
+            'x-lumoauth-vault-github-token',
+        ]);
+        assert.equal(seen['x-lumoauth-subject'], 'alice');
+        assert.equal(seen['x-lumoauth-scopes'], 'mcp:read');
+        assert.match(seen['x-lumoauth-vault-github-token'], /^vault_tok_conn_gh_prod_/);
+    });
+
+    test('an agent acting for a user: actor and agent id come from the token', async () => {
+        const base = await checkService({ vaultConnections: undefined });
+        const token = makeToken({ sub: 'agent_agt_real', is_agent: true, act: { sub: 'agent_agt_outer' } });
+        const headers = { ...HEADERS, 'mcp-protocol-version': '2025-11-25', authorization: `Bearer ${token}`, ...forged };
+        assert.equal((await throughEnvoy(base, '/mcp', headers, JSON.stringify(listTools))).status, 200);
+        const seen = lumoHeaders(upstream.seen.at(-1).headers);
+        assert.equal(seen['x-lumoauth-agent-id'], 'agt_real');
+        assert.equal(seen['x-lumoauth-actor'], 'agent_agt_outer');
+        assert.equal(seen['x-lumoauth-is-jit'], undefined);
+        assert.equal(seen['x-lumoauth-vault-github-token'], undefined);
+        assert.equal(seen['x-lumoauth-jit-token'], undefined);
+    });
+
+    test('identity headers off: no X-LumoAuth-* header arrives at all', async () => {
+        const base = await checkService({ identityHeaders: false, vaultConnections: undefined });
+        const headers = { ...HEADERS, 'mcp-protocol-version': '2025-11-25', authorization: `Bearer ${makeToken()}`, ...forged };
+        assert.equal((await throughEnvoy(base, '/mcp', headers, JSON.stringify(listTools))).status, 200);
+        assert.deepEqual(lumoHeaders(upstream.seen.at(-1).headers), {});
+    });
+
+    test('public paths and discovery answers also remove them', async () => {
+        const base = await checkService();
+        for (const path of ['/healthz', '/.well-known/oauth-protected-resource/mcp']) {
+            const check = await fetch(`${base}${path}`, { headers: forged });
+            assert.equal(check.status, 200, path);
+            const removed = check.headers.get('x-envoy-auth-headers-to-remove').split(',');
+            for (const name of Object.keys(forged)) assert.ok(removed.includes(name), `${path}: ${name}`);
+        }
+    });
+
+    test('a refusal sets no identity header', async () => {
+        const base = await checkService();
+        const check = await fetch(`${base}/mcp`, { method: 'POST', headers: { ...HEADERS, ...forged } });
+        assert.equal(check.status, 401);
+        assert.equal(check.headers.get('x-lumoauth-subject'), null);
+    });
+});
+
+describe('Envoy ext_authz mode: the path and DPoP htu behind a gateway', () => {
+    const servers = [];
+    after(() => {
+        for (const server of servers) server.close();
+    });
+
+    async function checkService(authOptions = {}) {
+        const fake = fakeLumoAuth();
+        const auth = lumoAuth({ issuer: ISSUER, orgId: 'acme', serverId: SERVER_ID, fetch: fake.fetch, env: {}, ...authOptions });
+        const server = createExtAuthzServer({ auth, publicPaths: ['/healthz'], log: () => {} });
+        servers.push(server);
+        return listen(server);
+    }
+
+    // What Envoy sends: the client's method and path, its Host, Authorization and DPoP.
+    function check(base, { path = '/mcp', signedUrl, headers = {} } = {}) {
+        const signer = DpopProofSigner.generate();
+        const token = makeToken({ sub: 'agent_agt_42', is_agent: true, cnf: { jkt: signer.thumbprint } });
+        return fetch(`${base}${path}`, {
+            method: 'POST',
+            headers: {
+                ...HEADERS,
+                authorization: `DPoP ${token}`,
+                dpop: signer.createProof({ method: 'POST', url: signedUrl, accessToken: token }),
+                ...headers,
+            },
+            body: JSON.stringify(listTools),
+        });
+    }
+
+    test('Envoy at the Resource URI: the proof for the public URL is accepted', async () => {
+        const base = await checkService();
+        assert.equal((await check(base, { signedUrl: RESOURCE })).status, 200);
+        const other = await check(base, { signedUrl: 'https://mcp.example.com/other' });
+        assert.equal(other.status, 401);
+        assert.match(other.headers.get('www-authenticate'), /invalid_dpop_proof/);
+    });
+
+    test('a proxy in front removes a prefix: --public-url makes the htu the public URL', async () => {
+        const signedUrl = 'https://gw.example.com/invoices/mcp';
+        const plain = await checkService();
+        assert.equal((await check(plain, { signedUrl })).status, 401);
+        const configured = await checkService({ requestUrl: publicRequestUrl('https://gw.example.com/invoices/') });
+        assert.equal((await check(configured, { signedUrl })).status, 200);
+    });
+
+    test('headers that a client can send never choose the path (no way around the token check)', async () => {
+        const base = await checkService();
+        for (const name of ['x-envoy-original-path', 'x-forwarded-uri']) {
+            const response = await fetch(`${base}/mcp`, { method: 'POST', headers: { ...HEADERS, [name]: '/healthz' } });
+            assert.equal(response.status, 401, name);
+        }
+        assert.equal((await fetch(`${base}/healthz`)).status, 200);
+    });
+
+    test('--public-url must be an absolute http(s) URL without a query', () => {
+        assert.throws(() => publicRequestUrl('/invoices'), /absolute URL/);
+        assert.throws(() => publicRequestUrl('https://gw.example.com/invoices?x=1'), /without a query/);
+        assert.equal(publicRequestUrl('https://gw.example.com/invoices')({ url: '/mcp?x=1' }), 'https://gw.example.com/invoices/mcp');
     });
 });

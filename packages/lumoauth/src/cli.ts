@@ -37,10 +37,16 @@ Options:
   --port <n>             Port to listen on (PORT, default 8080)
   --host <address>       Address to listen on (default 0.0.0.0)
   --path <path>          Public path of the MCP endpoint (default: the Resource URI's path, or /mcp)
+  --public-url <url>     Public URL of this service's root, for the DPoP check: a proof
+                         must name this URL plus the request path (default: the
+                         Resource URI's origin). Set it when a proxy in front
+                         removes a path prefix, e.g. https://gw.example.com/invoices
   --scope <scope>        A scope every request needs; repeat for more
   --public <path>        Forward this path without a token (health checks); repeatable
   --jit <tool=type[:a]>  Require a JIT/RAR grant for a tool (e.g. refund=payment:refund); repeatable
-  --vault <slug=conn>    Inject X-LumoAuth-Vault-<Slug>-Token from Token Vault; repeatable
+  --vault <slug=conn>    Inject X-LumoAuth-Vault-<Slug>-Token from Token Vault; repeatable.
+                         Needs an agent: AGENT_CLIENT_ID and AGENT_CLIENT_SECRET,
+                         or LUMOAUTH_AGENT_TOKEN
   --tool-policy          Require LumoAuth's per-tool policy (LUMOAUTH_MCP_CLIENT_ID and _SECRET)
   --no-tool-policy       Do not ask LumoAuth about tools
   --no-identity-headers  Do not send X-LumoAuth-* identity headers upstream
@@ -68,7 +74,7 @@ type LumoAuthValues = {
 
 class UsageError extends Error {}
 
-function makeAuth(values: LumoAuthValues): LumoMcpAuth {
+function makeAuth(values: LumoAuthValues, publicUrl?: string): LumoMcpAuth {
     return lumoAuth({
         orgId: values.org,
         serverId: values.server,
@@ -76,7 +82,30 @@ function makeAuth(values: LumoAuthValues): LumoMcpAuth {
         lumoauthUrl: values['lumoauth-url'],
         issuer: values.issuer,
         requiredScopes: values.scope,
+        requestUrl: publicUrl ? publicRequestUrl(publicUrl) : undefined,
     });
+}
+
+/**
+ * `--public-url`: the DPoP `htu` of a request is this URL followed by the
+ * request's path (without the query), e.g. `https://gw.example.com/invoices`
+ * + `/mcp`.
+ */
+export function publicRequestUrl(publicUrl: string): (request: { url: string }) => string {
+    let base: URL;
+    try {
+        base = new URL(publicUrl);
+    } catch {
+        throw new UsageError(`--public-url must be an absolute URL, got '${publicUrl}'`);
+    }
+    if ((base.protocol !== 'https:' && base.protocol !== 'http:') || base.search || base.hash) {
+        throw new UsageError(`--public-url must be an http(s) URL without a query, got '${publicUrl}'`);
+    }
+    const root = `${base.origin}${base.pathname.replace(/\/+$/, '')}`;
+    return (request) => {
+        const path = /^https?:\/\//i.test(request.url) ? new URL(request.url).pathname : request.url.split('?')[0];
+        return `${root}${path.startsWith('/') ? path : `/${path}`}`;
+    };
 }
 
 const log = (line: string) => console.error(line);
@@ -138,6 +167,7 @@ async function secure(args: string[], command: string[], forceExtAuthz = false):
             'tool-policy': { type: 'boolean' },
             'no-tool-policy': { type: 'boolean' },
             'no-identity-headers': { type: 'boolean' },
+            'public-url': { type: 'string' },
         },
     });
     const isExtAuthz = forceExtAuthz || Boolean(values['ext-authz']);
@@ -156,7 +186,7 @@ async function secure(args: string[], command: string[], forceExtAuthz = false):
 
     const jit = parseJitSpecs(values.jit);
     const vaultConnections = parseVaultSpecs(values.vault);
-    const auth = makeAuth(values);
+    const auth = makeAuth(values, values['public-url']);
     const config = await auth.ready();
     let toolPolicy = auth.hasToolPolicy && !values['no-tool-policy'];
     if (values['tool-policy']) {
@@ -262,6 +292,35 @@ async function secure(args: string[], command: string[], forceExtAuthz = false):
     process.once('SIGTERM', stop);
 }
 
+/**
+ * Can an MCP client register itself? LumoAuth names its registration
+ * endpoint in every discovery document, also when the organization has
+ * dynamic registration switched off, so the metadata alone does not say.
+ * The check sends an empty request (no credential, no redirect URI): it is
+ * answered before anything is created, with 403 when registration is off,
+ * 401 when an initial access token is required, and 400 for the missing
+ * metadata when anyone may register.
+ */
+async function dynamicRegistration(endpoint: unknown): Promise<string> {
+    if (typeof endpoint !== 'string') return 'no';
+    let status: number;
+    try {
+        const response = await fetch(endpoint, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+            body: '{}',
+        });
+        status = response.status;
+        await response.body?.cancel();
+    } catch (error) {
+        return `unknown (${endpoint}: ${(error as Error).message})`;
+    }
+    if (status === 400) return 'yes';
+    if (status === 401) return 'no: registration needs an initial access token, so MCP clients cannot register by themselves';
+    if (status === 403) return 'no: not enabled for this organization (clients need a client metadata document or a registered client ID)';
+    return `unknown (HTTP ${status} from ${endpoint})`;
+}
+
 async function check(args: string[]): Promise<void> {
     const { values } = parseArgs({ args, strict: true, options: LUMOAUTH_OPTIONS });
     const auth = makeAuth(values);
@@ -291,7 +350,7 @@ async function check(args: string[]): Promise<void> {
         out(`  issuer matches        ${metadata.issuer === config.issuer ? 'yes' : `NO (${String(metadata.issuer)})`}`);
         out(`  PKCE S256             ${pkce ? 'yes' : 'NO: MCP clients refuse authorization servers without it'}`);
         out(`  client metadata docs  ${metadata.client_id_metadata_document_supported === true ? 'yes' : 'no'}`);
-        out(`  dynamic registration  ${typeof metadata.registration_endpoint === 'string' ? 'yes' : 'no'}`);
+        out(`  dynamic registration  ${await dynamicRegistration(metadata.registration_endpoint)}`);
     } catch (error) {
         out(`Authorization server: cannot read ${discoveryUrl}: ${(error as Error).message}`);
         process.exitCode = 1;

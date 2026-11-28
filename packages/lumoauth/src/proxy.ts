@@ -351,13 +351,15 @@ export function createSecureProxy(options: ProxyOptions): Server {
                     const required = normalizeAuthorizationDetails(jitSpec);
                     const missing = missingAuthorizationDetails(required, caller.authorizationDetails);
                     if (missing.length > 0) {
-                        const jitRefusal = refusedJitToolResult(call.id, call.name, missing);
+                        const jitRefusal = refusedJitToolResult(call.id, call.name, missing, caller.jitTokenError);
                         res.setHeader('Insufficient-Authorization-Details', jitRefusal.headerValue);
                         writeJson(
                             res,
                             200,
                             inspection.isBatch
-                                ? inspection.toolCalls.map((c) => refusedJitToolResult(c.id, call.name, missing).body)
+                                ? inspection.toolCalls.map(
+                                      (c) => refusedJitToolResult(c.id, call.name, missing, caller.jitTokenError).body,
+                                  )
                                 : jitRefusal.body,
                         );
                         return;

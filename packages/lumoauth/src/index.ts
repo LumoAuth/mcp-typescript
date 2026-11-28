@@ -14,4 +14,4 @@ export {
     refusedToolResult,
     type Inspection,
 } from './jsonrpc';
-export { main } from './cli';
+export { main, publicRequestUrl } from './cli';

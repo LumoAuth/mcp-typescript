@@ -1,4 +1,4 @@
-import type { LumoAuthInfo, LumoMcpAuth } from './auth';
+import type { LumoAuthInfo, LumoMcpAuth, ProtectOptions } from './auth';
 import { LumoAuthChallenge, type SimpleResponse } from './challenge';
 
 /**
@@ -16,6 +16,8 @@ export interface NodeRequestLike {
     originalUrl?: string;
     headers: Record<string, string | string[] | undefined>;
     auth?: unknown;
+    /** The parsed body (`express.json()`), read for `toolScopes`. */
+    body?: unknown;
 }
 
 export interface NodeResponseLike {
@@ -82,7 +84,7 @@ export function discoveryMiddleware(auth: LumoMcpAuth): NodeMiddleware {
  * Requires a valid LumoAuth token and sets `req.auth`, which the MCP SDK's
  * Streamable HTTP transport passes to tool handlers.
  */
-export function protectMiddleware(auth: LumoMcpAuth, options: { requiredScopes?: string[] } = {}): NodeMiddleware {
+export function protectMiddleware(auth: LumoMcpAuth, options: ProtectOptions = {}): NodeMiddleware {
     return async (req, res, next) => {
         let info: LumoAuthInfo;
         try {
@@ -90,6 +92,13 @@ export function protectMiddleware(auth: LumoMcpAuth, options: { requiredScopes?:
                 { method: req.method ?? 'GET', url: req.originalUrl ?? req.url ?? '/', headers: req.headers },
                 options,
             );
+            if (options.toolScopes) {
+                const challenge = await auth.toolScopeChallenge(info, parsedBody(req.body), options.toolScopes);
+                if (challenge) {
+                    writeChallenge(res, challenge);
+                    return;
+                }
+            }
         } catch (error) {
             if (error instanceof LumoAuthChallenge) writeChallenge(res, error);
             else serverError(res, error);
@@ -98,4 +107,16 @@ export function protectMiddleware(auth: LumoMcpAuth, options: { requiredScopes?:
         req.auth = info;
         next?.();
     };
+}
+
+/** The JSON-RPC body that a body parser left on `req.body` (object, string or Buffer). */
+function parsedBody(body: unknown): unknown {
+    if (typeof body === 'string' || body instanceof Uint8Array) {
+        try {
+            return JSON.parse(Buffer.from(body).toString('utf8'));
+        } catch {
+            return undefined;
+        }
+    }
+    return body;
 }

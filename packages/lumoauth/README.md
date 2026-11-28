@@ -92,14 +92,24 @@ Calls without a token no longer reach your server. The `401` tells MCP clients w
 
 ### 4. Sign in from a client
 
-First, create an application for the client in the portal:
+Claude Code identifies itself with its [Client ID Metadata Document](https://docs.lumoauth.dev/mcp/client-id-metadata-documents), so you register nothing for it:
+
+```bash
+claude mcp add --transport http invoices http://localhost:8080/mcp
+
+claude mcp login invoices
+```
+
+LumoAuth reads Claude Code's metadata document when you sign in. This works while **Client ID metadata documents (CIMD)** is on for your organization, which is the default (**Security → Sign-in settings → Platform security**).
+
+A client without a metadata document needs an application, and so does every client when your organization has CIMD off:
 
 1. Open **Applications**, click **New application** and choose **Single-page or mobile app**.
 2. Set **Application name** to `Local MCP client` and **Redirect URI** to `http://localhost:8765/callback`.
 3. Click **Create application** and copy the **Client ID**.
 4. On the **Configuration** tab, set **Scopes** to `openid profile email offline_access mcp:read`. Click **Save configuration**.
 
-Then connect Claude Code, with your client ID:
+Then give the client that client ID. For Claude Code:
 
 ```bash
 claude mcp add --transport http \
@@ -116,7 +126,7 @@ Your browser opens on the LumoAuth sign-in page. After you sign in and approve, 
 invoices: http://localhost:8080/mcp (HTTP) - ✔ Connected
 ```
 
-Other MCP clients connect the same way if they let you set a client ID and a callback port. [Troubleshooting](#troubleshooting) explains the errors that you may see.
+Other MCP clients connect the same way: with a metadata document, or with a client ID and a callback port. [Troubleshooting](#troubleshooting) explains the errors that you may see.
 
 ### Before you go to production
 
@@ -182,14 +192,16 @@ npx lumoauth secure \
   --jit delete_user=user_management:delete,purge
 ```
 
-Clients can present the JIT approval either inside the MCP access token (`authorization_details`) or in the `X-LumoAuth-Jit-Token` HTTP header.
+The client sends the approval in the `X-LumoAuth-Jit-Token` header, next to its normal token: the JIT token that LumoAuth issued for its approved request (`POST /jit/request/{id}/token`). `lumoauth` checks it as [`@lumoauth/mcp`](https://www.npmjs.com/package/@lumoauth/mcp#how-clients-send-a-jit-token) does (signature of your organization, `typ: JWT`, `aud` = the organization, not expired, issued to this caller) and never passes it to your server.
 
 ## Injecting third-party API tokens from Token Vault (`--vault`)
 
 **Why it is useful:** If your upstream MCP server calls GitHub, Slack, Jira, or Google Workspace, you do not need to hardcode shared API keys or modify the server to integrate with LumoAuth's SDK. With `--vault <slug>=<connection_id>`, `lumoauth` fetches a short-lived access token from LumoAuth's Token Vault for the verified caller (automatically passing `user_id` when the caller is a person or an agent acting for a person) and injects it into the upstream request as `X-LumoAuth-Vault-<Slug>-Token`:
 
 ```bash
-export LUMOAUTH_AGENT_TOKEN=agk_...
+# The agent that lumoauth acts as: LumoAuth gives vault tokens to agents only.
+export AGENT_CLIENT_ID=agt_0123456789abcdef
+export AGENT_CLIENT_SECRET=...
 
 npx lumoauth secure \
   --upstream http://127.0.0.1:8000/mcp \
@@ -197,7 +209,9 @@ npx lumoauth secure \
   --vault slack=conn_slack_workspace
 ```
 
-Your upstream server simply reads the `X-LumoAuth-Vault-Github-Token` and `X-LumoAuth-Vault-Slack-Token` headers. Any client-supplied `X-LumoAuth-*` headers are always stripped first.
+`lumoauth` asks for the agent's token and renews it before it expires. `LUMOAUTH_AGENT_TOKEN` works too, for a fixed credential such as the agent's `agk_` API key. The server's own client (`LUMOAUTH_MCP_CLIENT_ID`) is for the per-tool policy and cannot fetch vault tokens. How to set up the agent: see [Token Vault in `@lumoauth/mcp`](https://www.npmjs.com/package/@lumoauth/mcp#fetching-a-token-with-authvaulttoken).
+
+Your upstream server simply reads the `X-LumoAuth-Vault-Github-Token` and `X-LumoAuth-Vault-Slack-Token` headers. Any client-supplied `X-LumoAuth-*` headers are always stripped first. In `ext-authz` mode, Envoy strips them: see [Envoy `ext_authz` mode](#envoy-ext_authz-mode).
 
 ## Distributed tracing (`traceparent`)
 
@@ -223,14 +237,27 @@ For each incoming request forwarded by Envoy (`envoy.filters.http.ext_authz`):
 - Inspects buffered JSON-RPC `tools/call` bodies (`with_request_body` in Envoy) to enforce LumoAuth's per-tool policy and `--jit` step-up requirements before the request reaches the upstream pod.
 - Returns `200 OK` with `X-LumoAuth-*`, `X-LumoAuth-Vault-*-Token`, and `traceparent` headers for Envoy to inject into the upstream request.
 
-Ready-to-use deployment manifests are included in the repository:
-- [`Dockerfile`](../../Dockerfile) — multi-stage non-root (`65532:65532`) container image with `/healthz` healthcheck.
-- [`deploy/kubernetes-sidecar.yaml`](../../deploy/kubernetes-sidecar.yaml) — Kubernetes Deployment running `lumoauth` as a sidecar in front of a loopback MCP container.
-- [`deploy/envoy-ext-authz.yaml`](../../deploy/envoy-ext-authz.yaml) — Envoy configuration with `with_request_body` JSON-RPC inspection and upstream identity header injection.
+**Only the check service sets `X-LumoAuth-*` headers.** Envoy replaces the headers that the answer sets, but it passes on every other header that the client sent. So each `200 OK` also lists, in `x-envoy-auth-headers-to-remove`, every `X-LumoAuth-*` header that it does not set: the identity headers that do not apply to the caller, `X-LumoAuth-Jit-Token`, and any other `X-LumoAuth-*` header of the request. Envoy removes them before the upstream. For this to work, your Envoy configuration must:
+
+- pass the client's `x-lumoauth-*` headers to the check service (`allowed_headers` with the prefix `x-lumoauth-`);
+- let the answer set them on the upstream request (`allowed_upstream_headers` with the same prefix).
+
+The shipped configuration does both. It also removes the identity headers of the client before the check, with a `header_mutation` filter, and it never lets `ext_authz` fail open.
+
+**DPoP behind Envoy.** Envoy's check request carries the client's method and path. A DPoP proof must name the URL that the client called (`htu`), and the check service builds that URL from the Resource URI's origin and the request path. This is right when clients reach Envoy at the Resource URI and nothing in front of Envoy changes the path. When a load balancer in front removes a prefix (clients call `https://gw.example.com/invoices/mcp`, Envoy sees `/mcp`), start the check service with `--public-url https://gw.example.com/invoices`. The load balancer must also send the metadata path, `/.well-known/oauth-protected-resource/invoices/mcp`, to Envoy unchanged. Do not set `path_prefix` on Envoy's `http_service`: the check service would see that prefix in the path. The check service reads the path from the check request only, never from headers such as `x-forwarded-uri` or `x-envoy-original-path`.
+
+Deployment files are included in the repository:
+- [`Dockerfile`](../../Dockerfile) — multi-stage non-root (`65532:65532`) container image with a `/healthz` health check. **There is no published image.** Build it from the repository and push it to your own registry: `docker build -t registry.example.com/lumoauth-mcp:1.4.0 .`. The image's command is `lumoauth`, so `docker run <image> ext-authz --port 9001` starts the check service.
+- [`deploy/kubernetes-sidecar.yaml`](../../deploy/kubernetes-sidecar.yaml) — Kubernetes Deployment running `lumoauth` as a sidecar in front of a loopback MCP container. Set its `image:` to the image that you built, and its upstream image to your MCP server.
+- [`deploy/envoy-ext-authz.yaml`](../../deploy/envoy-ext-authz.yaml) — Envoy configuration (tested with Envoy 1.34) with `with_request_body` JSON-RPC inspection, upstream identity headers, and the removal of client `x-lumoauth-*` headers.
+
+Without an image of your own, the sidecar container can also be `node:22-alpine` running `npx --yes lumoauth@1.4.0 secure …`. It then downloads the package each time the pod starts, so it needs access to the npm registry and a writable `HOME`.
 
 ## Check the setup
 
-`npx lumoauth check` prints what the registration says, the discovery document and the `401` challenge. It also prints what the authorization server advertises: PKCE, client metadata documents and dynamic registration.
+`npx lumoauth check` prints what the registration says, the discovery document and the `401` challenge. It also prints what the authorization server offers: PKCE, client metadata documents and dynamic registration.
+
+LumoAuth names its registration endpoint in every discovery document, so the check asks the endpoint itself. It sends an empty request without a credential, which LumoAuth refuses before it creates anything. The line then says `yes` when any client may register, `no` when the organization has dynamic registration switched off or asks for an initial access token, and `unknown` for any other answer. The refused request can appear in the organization's audit log.
 
 ```console
 $ npx lumoauth check
@@ -257,10 +284,11 @@ Run `npx lumoauth --help` for all of them. The common ones:
 | `--ext-authz` | | Run as an Envoy HTTP `ext_authz` check server |
 | `--port`, `--host` | `PORT` | Where to listen (default `0.0.0.0:8080`) |
 | `--path` | | Public path of the MCP endpoint (default: the Resource URI's path) |
+| `--public-url` | | Public URL of the service's root, for the DPoP check, when a proxy in front removes a path prefix (default: the Resource URI's origin) |
 | `--scope` | | A scope that every request needs (repeatable) |
 | `--public` | | A path that needs no token, such as `/health` (repeatable) |
 | `--jit` | | Require a JIT/RAR grant for a tool, e.g. `refund=payment:refund` (repeatable) |
-| `--vault` | `LUMOAUTH_AGENT_TOKEN` | Inject `X-LumoAuth-Vault-<Slug>-Token` from Token Vault, e.g. `github=conn_123` (repeatable) |
+| `--vault` | `AGENT_CLIENT_ID` + `AGENT_CLIENT_SECRET`, or `LUMOAUTH_AGENT_TOKEN` | Inject `X-LumoAuth-Vault-<Slug>-Token` from Token Vault, e.g. `github=conn_123` (repeatable) |
 
 ## Troubleshooting
 
@@ -271,7 +299,7 @@ Run `npx lumoauth --help` for all of them. The common ones:
 | `Protected resource … does not match expected …` | The client connects to a URL that differs from the Resource URI. `localhost` and `127.0.0.1` count as different. | Use the Resource URI exactly. |
 | `invalid_dpop_proof` or `DPoP proof required` | **Require DPoP** is on and the client sends no proof. | Switch it off, then restart `lumoauth`. |
 | `invalid_scope` … `not allowed for this client` | The application does not allow a scope that the client asks for. | Add the scope to the application's **Scopes**. Many clients add `offline_access` on their own. |
-| `Invalid Redirect URL` on a LumoAuth page | The client's redirect URI is not registered. LumoAuth accepts a changing port only on `127.0.0.1` and `[::1]`, not on `localhost`. | Create an application with the exact URI, and give the client a fixed callback port. |
+| `Invalid Redirect URL` on a LumoAuth page | The client's redirect URI is not registered. A changing port is accepted on `127.0.0.1` and `[::1]`, and on `http://localhost` for a public application (**Single-page or mobile app**, or a metadata-document client such as Claude Code). The host and path must be the registered ones: `localhost` and `127.0.0.1` count as different. A confidential application needs the exact port on `localhost`. | Register the URI that the client uses (for example `http://localhost/callback`) on a public application, or give the client a fixed callback port. |
 | `Dynamic client registration is not enabled` | The client tried to register itself, which is off by default. | Give the client a client ID, as in [step 4](#4-sign-in-from-a-client). |
 | The list of tools is empty | The per-tool policy is on and the caller has no grant. | See [Per-tool policy](#per-tool-policy). |
 | A registration change has no effect | `lumoauth` reads the registration at start-up. | Restart `lumoauth`. |
