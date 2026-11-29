@@ -1,0 +1,217 @@
+# Publishes the two npm packages (@lumoauth/mcp and lumoauth) when a release tag
+# v<X.Y.Z> is pushed (playbooks/release/sdk-release mcp-typescript … pushes it; see
+# playbooks/sdk-ci-publishing.md).
+#
+# npm Trusted Publishing: npm accepts the upload only from this repository, this workflow file and
+# the `npm` environment, with a short-lived OIDC token. No npm token is stored anywhere. Because
+# the repository is public, npm adds a provenance attestation to every version.
+#
+# The workflow that runs is the copy in the tagged commit, so the checks in it catch mistakes, not
+# someone who can push tags. Who can publish is set in GitHub: the tag ruleset (who may create
+# v* tags) and the `npm` environment (only v* tags may deploy to it).
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions: {}
+
+# bash -eo pipefail: a failing command inside a pipe fails the step.
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # Publish order: the CLI depends on @lumoauth/mcp.
+  PACKAGES: '@lumoauth/mcp lumoauth'
+
+jobs:
+  build:
+    name: Build, test and pack
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.tag.outputs.version }}
+    steps:
+      - name: Run only in LumoAuth/mcp-typescript
+        run: |
+          if [[ $GITHUB_REPOSITORY != LumoAuth/mcp-typescript ]]; then
+            echo "::error::This workflow publishes LumoAuth/mcp-typescript, not $GITHUB_REPOSITORY"
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the tag
+        id: tag
+        env:
+          RELEASE_SIGNERS: ${{ vars.RELEASE_SIGNERS }}
+        run: |
+          tag=$GITHUB_REF_NAME
+          version=${tag#v}
+          if [[ ! $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::$tag is not v<X.Y.Z>"; exit 1
+          fi
+          if [[ $(git cat-file -t "refs/tags/$tag") != tag ]]; then
+            echo "::error::$tag is a lightweight tag; release tags are annotated"; exit 1
+          fi
+          for f in packages/*/package.json; do
+            have=$(jq -r .version "$f")
+            if [[ $have != "$version" ]]; then
+              echo "::error::$f says version $have, the tag says $version"; exit 1
+            fi
+          done
+          mcp_range=$(jq -r '.dependencies["@lumoauth/mcp"]' packages/lumoauth/package.json)
+          if [[ $mcp_range != "^$version" ]]; then
+            echo "::error::packages/lumoauth/package.json requires @lumoauth/mcp $mcp_range, expected ^$version"; exit 1
+          fi
+          if ! grep -qx "const VERSION = '$version';" packages/lumoauth/src/cli.ts; then
+            echo "::error::packages/lumoauth/src/cli.ts does not set VERSION = '$version'"; exit 1
+          fi
+          if [[ -n $RELEASE_SIGNERS ]]; then
+            printf '%s\n' "$RELEASE_SIGNERS" > "$RUNNER_TEMP/allowed_signers"
+            if ! git -c gpg.ssh.allowedSignersFile="$RUNNER_TEMP/allowed_signers" verify-tag "refs/tags/$tag"; then
+              echo "::error::$tag is not signed by a key in the RELEASE_SIGNERS variable"; exit 1
+            fi
+          else
+            echo "::warning::The RELEASE_SIGNERS variable is not set, so the tag signature was not checked"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      # --ignore-scripts: no dependency runs an install script on the machine that builds the
+      # tarballs. The build and the tests do not need one.
+      - name: Install
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Build
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          npm run build
+          cli_version=$(node packages/lumoauth/dist/cli.js --version)
+          if [[ $cli_version != "$VERSION" ]]; then
+            echo "::error::built CLI printed $cli_version, expected $VERSION"; exit 1
+          fi
+
+      - name: Test
+        run: npm test
+
+      - name: Pack
+        run: |
+          mkdir -p "$RUNNER_TEMP/npm"
+          for p in $PACKAGES; do
+            npm pack --workspace "$p" --pack-destination "$RUNNER_TEMP/npm" --ignore-scripts --loglevel=error
+          done
+          mv "$RUNNER_TEMP/npm" npm-tarballs
+
+      - name: Check the tarballs against the tagged source tree
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: node .github/release/check-tarballs.mjs npm-tarballs "$VERSION"
+
+      - name: Record the tarball hashes
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          {
+            echo "### npm packages $VERSION"
+            echo '```'
+            (cd npm-tarballs && sha256sum -- *)
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-tarballs
+          path: npm-tarballs/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish to npm
+    needs: build
+    runs-on: ubuntu-24.04
+    environment:
+      name: npm
+      url: https://www.npmjs.com/package/@lumoauth/mcp
+    permissions:
+      id-token: write # the OIDC token for Trusted Publishing and for signing the provenance
+    steps:
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      # Trusted Publishing needs npm 11.5.1 or later. No registry-url and no NODE_AUTH_TOKEN:
+      # a token in .npmrc would be used instead of the OIDC exchange.
+      - name: Check the npm version
+        run: |
+          v=$(npm --version)
+          if [[ $(printf '%s\n' 11.5.1 "$v" | sort -V | head -1) != 11.5.1 ]]; then
+            echo "::error::npm $v is too old for Trusted Publishing (11.5.1 or later)"; exit 1
+          fi
+          echo "npm $v"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-tarballs
+          path: npm-tarballs
+
+      # A re-run skips the versions that npm already has, so a failed run can be repeated.
+      - name: Publish, in dependency order
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          for p in $PACKAGES; do
+            if [[ $(npm view "$p@$VERSION" version 2>/dev/null) == "$VERSION" ]]; then
+              echo "$p@$VERSION is already on npm"
+              continue
+            fi
+            n=${p#@}
+            npm publish "./npm-tarballs/${n//\//-}-$VERSION.tgz" --access public --provenance
+          done
+
+  provenance:
+    name: Verify the provenance on npm
+    needs: [build, publish]
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      # npm audit signatures checks the registry signature and the provenance attestation of
+      # every installed package; the loop first waits until npm serves the new versions.
+      - name: Install the two versions and check their signatures and attestations
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          specs=()
+          for p in $PACKAGES; do
+            for _ in $(seq 90); do
+              [[ $(npm view "$p@$VERSION" version 2>/dev/null) == "$VERSION" ]] && break
+              sleep 10
+            done
+            if [[ $(npm view "$p@$VERSION" dist.attestations.provenance.predicateType 2>/dev/null) != https://slsa.dev/provenance/* ]]; then
+              echo "::error::$p@$VERSION has no provenance attestation"; exit 1
+            fi
+            specs+=("$p@$VERSION")
+          done
+          mkdir check && cd check
+          npm init -y >/dev/null
+          npm install --ignore-scripts --no-audit --no-fund "${specs[@]}"
+          npm audit signatures

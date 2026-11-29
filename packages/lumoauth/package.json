@@ -3,6 +3,11 @@
     "version": "1.4.0",
     "description": "`npx lumoauth secure`: put LumoAuth sign-in and per-tool authorization in front of an existing MCP server, without changing its code.",
     "license": "MIT",
+    "repository": {
+        "type": "git",
+        "url": "git+https://github.com/LumoAuth/mcp-typescript.git",
+        "directory": "packages/lumoauth"
+    },
     "author": "LumoAuth",
     "publishConfig": {
         "access": "public",
