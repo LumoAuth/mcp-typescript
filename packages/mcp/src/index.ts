@@ -86,6 +86,7 @@ export {
     type AuthorizationDetail,
     type GuardOptions,
     type SecureToolsOptions,
+    type DelegatedCallPolicy,
     type ToolPolicyOptions,
     type VaultToken,
     type VaultTokenOptions,

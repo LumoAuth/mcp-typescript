@@ -7,7 +7,8 @@
 #
 # Envoy buffers up to 64 KiB of each JSON-RPC request body (`with_request_body`)
 # so that the check service can apply LumoAuth's per-tool policy and `--jit` on
-# `tools/call`. On `200 OK`, Envoy sets the verified `x-lumoauth-*` and
+# `tools/call`. A longer body, or one that the check service cannot read as
+# JSON-RPC, is refused. On `200 OK`, Envoy sets the verified `x-lumoauth-*` and
 # `traceparent` headers of the answer on the upstream request.
 #
 # Only the check service may set `x-lumoauth-*` headers. Two layers make sure
@@ -79,8 +80,11 @@ static_resources:
                       # When the check service cannot answer, refuse the request.
                       failure_mode_allow: false
                       with_request_body:
+                        # A longer body is answered with 413. Keep
+                        # `allow_partial_message` off: the check service cannot
+                        # apply a rule to a part of a message, and refuses it.
                         max_request_bytes: 65536
-                        allow_partial_message: true
+                        allow_partial_message: false
                       # The request headers that the check service sees.
                       allowed_headers:
                         patterns:
@@ -88,6 +92,7 @@ static_resources:
                           - exact: "dpop"
                           - exact: "traceparent"
                           - exact: "content-type"
+                          - exact: "content-encoding"
                           # The JIT token, and every other `x-lumoauth-*`
                           # header that the client sent (layer 2).
                           - prefix: "x-lumoauth-"

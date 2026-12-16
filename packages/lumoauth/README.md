@@ -169,10 +169,10 @@ With the policy on, `lumoauth` asks LumoAuth about each tool and hides the tools
 **Every tool is denied until you grant it.** Set it up once:
 
 1. **Create the server's own application.** Open **Applications**, click **New application** and choose **Machine to machine**. Copy the **Client ID** and the **Client secret**, which is shown only once.
-2. **Allow the scope.** On the application's **Configuration** tab, set **Scopes** to `mcp:authorize`. The form also asks for a redirect URI, which this application does not use, so enter any `https://` URL. Click **Save configuration**.
+2. **Allow the scope.** On the application's **Configuration** tab, set **Scopes** to `mcp:authorize`. Click **Save configuration**.
 3. **Connect it to the MCP server.** Edit the server. In the step **Who may connect and how**, select the application under **Per-tool authorization**.
 4. **Give `lumoauth` the credentials.** Set `LUMOAUTH_MCP_CLIENT_ID` and `LUMOAUTH_MCP_CLIENT_SECRET`, then restart it. The policy is now on; `--no-tool-policy` turns it off.
-5. **Grant access.** Open **Relationships**. Under **Namespaces**, create the namespace that you need, with the relation `invoke`. Then, under **Tuples**, add one relationship for each grant:
+5. **Grant access.** Open **Relationships**. Under **Tuples**, add one relationship for each grant. The namespaces and the relation `invoke` exist already:
 
    | To grant | Object namespace | Object ID | Relation | Subject |
    | --- | --- | --- | --- | --- |
@@ -180,6 +180,20 @@ With the policy on, `lumoauth` asks LumoAuth about each tool and hides the tools
    | One tool | `mcp_tool` | `mcp_0123456789abcdef01234567/refund` | `invoke` | `agent` and the agent's id |
 
 Relationships are part of the Fine-grained authorization add-on. Without it, every tool is denied.
+
+When an agent acts for a person, LumoAuth is asked about **the agent**, because the agent makes the call. What the person allows is in the scopes of the token. Use `--delegated-calls both` to need a grant for the agent and for the person, or `--delegated-calls subject` to check the person only.
+
+### Requests that cannot be checked
+
+A rule needs a message that `lumoauth` and your server read in the same way. With the policy or `--jit` on, `lumoauth` therefore refuses a request body that it cannot read for certain:
+
+| Answer | When |
+| --- | --- |
+| `400` | The body is empty, not JSON in UTF-8 (or starts with a byte order mark), not JSON-RPC, names a field twice, or spells a field such as `method` in another case. A `tools/call` needs an `id` and a tool name. |
+| `413` | The body is too large to check. |
+| `415` | The body has a `Content-Encoding`, or a `charset` other than UTF-8. |
+
+MCP clients send plain UTF-8 JSON, so they do not notice this rule. It applies to every path except the `--public` ones.
 
 ## Step-up approval for sensitive tools (`--jit`)
 
@@ -234,15 +248,18 @@ npx lumoauth ext-authz --port 9001 --tool-policy --jit refund=payment_initiation
 For each incoming request forwarded by Envoy (`envoy.filters.http.ext_authz`):
 - Returns `200 OK` for public health paths (`--public /healthz`) and serves RFC 9728 discovery documents at `/.well-known/*`.
 - Returns `401` or `403` with `WWW-Authenticate` challenges when the Bearer or DPoP token is missing or invalid.
-- Inspects buffered JSON-RPC `tools/call` bodies (`with_request_body` in Envoy) to enforce LumoAuth's per-tool policy and `--jit` step-up requirements before the request reaches the upstream pod.
+- Inspects buffered JSON-RPC `tools/call` bodies (`with_request_body` in Envoy) to enforce LumoAuth's per-tool policy and `--jit` step-up requirements before the request reaches the upstream pod. A body that it [cannot check](#requests-that-cannot-be-checked) is refused.
 - Returns `200 OK` with `X-LumoAuth-*`, `X-LumoAuth-Vault-*-Token`, and `traceparent` headers for Envoy to inject into the upstream request.
 
-**Only the check service sets `X-LumoAuth-*` headers.** Envoy replaces the headers that the answer sets, but it passes on every other header that the client sent. So each `200 OK` also lists, in `x-envoy-auth-headers-to-remove`, every `X-LumoAuth-*` header that it does not set: the identity headers that do not apply to the caller, `X-LumoAuth-Jit-Token`, and any other `X-LumoAuth-*` header of the request. Envoy removes them before the upstream. For this to work, your Envoy configuration must:
+**Only the check service sets `X-LumoAuth-*` headers.** Envoy replaces the headers that the answer sets, but it passes on every other header that the client sent. So each `200 OK` also lists, in `x-envoy-auth-headers-to-remove`, every `X-LumoAuth-*` header that it does not set: the identity headers that do not apply to the caller, `X-LumoAuth-Jit-Token`, and any other `X-LumoAuth-*` header of the request. Envoy removes them before the upstream.
 
+Your Envoy configuration must:
+
+- send the whole body to the check service: `with_request_body` with `allow_partial_message: false`. Envoy then answers a body above `max_request_bytes` with `413`. The check service refuses a part of a body;
 - pass the client's `x-lumoauth-*` headers to the check service (`allowed_headers` with the prefix `x-lumoauth-`);
 - let the answer set them on the upstream request (`allowed_upstream_headers` with the same prefix).
 
-The shipped configuration does both. It also removes the identity headers of the client before the check, with a `header_mutation` filter, and it never lets `ext_authz` fail open.
+The shipped configuration does all three. It also removes the identity headers of the client before the check, with a `header_mutation` filter, and it never lets `ext_authz` fail open.
 
 **DPoP behind Envoy.** Envoy's check request carries the client's method and path. A DPoP proof must name the URL that the client called (`htu`), and the check service builds that URL from the Resource URI's origin and the request path. This is right when clients reach Envoy at the Resource URI and nothing in front of Envoy changes the path. When a load balancer in front removes a prefix (clients call `https://gw.example.com/invoices/mcp`, Envoy sees `/mcp`), start the check service with `--public-url https://gw.example.com/invoices`. The load balancer must also send the metadata path, `/.well-known/oauth-protected-resource/invoices/mcp`, to Envoy unchanged. Do not set `path_prefix` on Envoy's `http_service`: the check service would see that prefix in the path. The check service reads the path from the check request only, never from headers such as `x-forwarded-uri` or `x-envoy-original-path`.
 
@@ -288,6 +305,7 @@ Run `npx lumoauth --help` for all of them. The common ones:
 | `--scope` | | A scope that every request needs (repeatable) |
 | `--public` | | A path that needs no token, such as `/health` (repeatable) |
 | `--jit` | | Require a JIT/RAR grant for a tool, e.g. `refund=payment:refund` (repeatable) |
+| `--delegated-calls` | | Who needs the grant when an agent acts for a person: `agent` (default), `both` or `subject` |
 | `--vault` | `AGENT_CLIENT_ID` + `AGENT_CLIENT_SECRET`, or `LUMOAUTH_AGENT_TOKEN` | Inject `X-LumoAuth-Vault-<Slug>-Token` from Token Vault, e.g. `github=conn_123` (repeatable) |
 
 ## Troubleshooting
@@ -302,6 +320,7 @@ Run `npx lumoauth --help` for all of them. The common ones:
 | `Invalid Redirect URL` on a LumoAuth page | The client's redirect URI is not registered. A changing port is accepted on `127.0.0.1` and `[::1]`, and on `http://localhost` for a public application (**Single-page or mobile app**, or a metadata-document client such as Claude Code). The host and path must be the registered ones: `localhost` and `127.0.0.1` count as different. A confidential application needs the exact port on `localhost`. | Register the URI that the client uses (for example `http://localhost/callback`) on a public application, or give the client a fixed callback port. |
 | `Dynamic client registration is not enabled` | The client tried to register itself, which is off by default. | Give the client a client ID, as in [step 4](#4-sign-in-from-a-client). |
 | The list of tools is empty | The per-tool policy is on and the caller has no grant. | See [Per-tool policy](#per-tool-policy). |
+| `400`, `413` or `415` on a request that worked before | The per-tool policy or `--jit` is on, and `lumoauth` cannot read the body for certain. The log names the reason. | See [Requests that cannot be checked](#requests-that-cannot-be-checked). |
 | A registration change has no effect | `lumoauth` reads the registration at start-up. | Restart `lumoauth`. |
 
 ## License

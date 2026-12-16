@@ -1,5 +1,5 @@
 import { parseArgs } from 'node:util';
-import { lumoAuth, type AuthorizationDetail, type LumoMcpAuth } from '@lumoauth/mcp';
+import { lumoAuth, type AuthorizationDetail, type DelegatedCallPolicy, type LumoMcpAuth } from '@lumoauth/mcp';
 import { createExtAuthzServer } from './ext-authz';
 import { allowedToolNames, createSecureProxy } from './proxy';
 import { StdioBridge } from './stdio';
@@ -49,6 +49,9 @@ Options:
                          or LUMOAUTH_AGENT_TOKEN
   --tool-policy          Require LumoAuth's per-tool policy (LUMOAUTH_MCP_CLIENT_ID and _SECRET)
   --no-tool-policy       Do not ask LumoAuth about tools
+  --delegated-calls <who>
+                         Who needs the grant when an agent acts for a person:
+                         agent (default), both or subject
   --no-identity-headers  Do not send X-LumoAuth-* identity headers upstream
   -h, --help             Show this help
   -v, --version          Show the version
@@ -74,7 +77,16 @@ type LumoAuthValues = {
 
 class UsageError extends Error {}
 
-function makeAuth(values: LumoAuthValues, publicUrl?: string): LumoMcpAuth {
+const DELEGATED_CALLS = ['agent', 'both', 'subject'] as const;
+
+function parseDelegatedCalls(value?: string): DelegatedCallPolicy | undefined {
+    if (value === undefined) return undefined;
+    const mode = DELEGATED_CALLS.find((known) => known === value);
+    if (!mode) throw new UsageError(`--delegated-calls must be agent, both or subject, got '${value}'`);
+    return mode;
+}
+
+function makeAuth(values: LumoAuthValues, publicUrl?: string, delegatedCalls?: DelegatedCallPolicy): LumoMcpAuth {
     return lumoAuth({
         orgId: values.org,
         serverId: values.server,
@@ -83,6 +95,7 @@ function makeAuth(values: LumoAuthValues, publicUrl?: string): LumoMcpAuth {
         issuer: values.issuer,
         requiredScopes: values.scope,
         requestUrl: publicUrl ? publicRequestUrl(publicUrl) : undefined,
+        delegatedCalls,
     });
 }
 
@@ -166,6 +179,7 @@ async function secure(args: string[], command: string[], forceExtAuthz = false):
             vault: { type: 'string', multiple: true },
             'tool-policy': { type: 'boolean' },
             'no-tool-policy': { type: 'boolean' },
+            'delegated-calls': { type: 'string' },
             'no-identity-headers': { type: 'boolean' },
             'public-url': { type: 'string' },
         },
@@ -186,7 +200,7 @@ async function secure(args: string[], command: string[], forceExtAuthz = false):
 
     const jit = parseJitSpecs(values.jit);
     const vaultConnections = parseVaultSpecs(values.vault);
-    const auth = makeAuth(values, values['public-url']);
+    const auth = makeAuth(values, values['public-url'], parseDelegatedCalls(values['delegated-calls']));
     const config = await auth.ready();
     let toolPolicy = auth.hasToolPolicy && !values['no-tool-policy'];
     if (values['tool-policy']) {

@@ -9,7 +9,7 @@ import {
     type LumoAuthInfo,
     type LumoMcpAuth,
 } from '@lumoauth/mcp';
-import { inspect, refusedJitToolResult, refusedToolResult } from './jsonrpc';
+import { inspect, refusedJitToolResult, refusedToolResult, unreadableBody, type Unreadable } from './jsonrpc';
 
 /**
  * Envoy HTTP `ext_authz` server (`envoy.filters.http.ext_authz`).
@@ -21,7 +21,9 @@ import { inspect, refusedJitToolResult, refusedToolResult } from './jsonrpc';
  * - Returns `401` / `403` with RFC 9728 `WWW-Authenticate` challenges when
  *   the Bearer or DPoP token is missing or invalid.
  * - Evaluates per-tool Zanzibar policies (`toolPolicy`) and RFC 9396 JIT
- *   `authorization_details` (`jit`) when a JSON-RPC `tools/call` body is present.
+ *   `authorization_details` (`jit`) on the JSON-RPC body. With either of them
+ *   on, a POST without a body, a part of a body, or a body that cannot be read
+ *   for certain is refused: no rule could be applied to it.
  * - Returns `200 OK` with verified `X-LumoAuth-*` identity headers (and
  *   optional `X-LumoAuth-Vault-<Slug>-Token` headers) for Envoy to inject
  *   into the upstream MCP server request.
@@ -69,15 +71,26 @@ export interface ExtAuthzOptions {
     log?: (line: string) => void;
 }
 
-async function readBody(req: IncomingMessage, limit: number): Promise<Buffer> {
+/** The whole body, or `undefined` when it is longer than `limit`. */
+async function readBody(req: IncomingMessage, limit: number): Promise<Buffer | undefined> {
     const chunks: Buffer[] = [];
     let size = 0;
     for await (const chunk of req) {
         size += (chunk as Buffer).length;
-        if (size > limit) break;
-        chunks.push(chunk as Buffer);
+        // Keep reading, so that the answer can be sent on this connection.
+        if (size <= limit) chunks.push(chunk as Buffer);
     }
-    return Buffer.concat(chunks);
+    return size > limit ? undefined : Buffer.concat(chunks);
+}
+
+/** Methods whose requests carry no message. Every other one is inspected. */
+const WITHOUT_BODY = new Set(['GET', 'HEAD', 'OPTIONS', 'DELETE']);
+
+const TOO_LARGE: Unreadable = { status: 413, code: -32600, message: 'The request body is too large to check' };
+
+function header(req: IncomingMessage, name: string): string | undefined {
+    const value = req.headers[name];
+    return Array.isArray(value) ? value.join(',') : value;
 }
 
 function writeJson(res: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}): void {
@@ -168,9 +181,24 @@ export function createExtAuthzServer(options: ExtAuthzOptions): Server {
         }
         const caller = info.extra.caller;
 
-        const body = method === 'POST' ? await readBody(req, maxBody) : undefined;
-        if (body && body.length > 0 && (options.toolPolicy || options.jit)) {
-            const inspection = inspect(body.toString('utf8'));
+        const body = await readBody(req, maxBody);
+        // A POST whose body Envoy did not send here (no `with_request_body`)
+        // arrives empty, and is refused like any other body we cannot read.
+        const carriesMessage = !WITHOUT_BODY.has(method) || body === undefined || body.length > 0;
+        if (carriesMessage && (options.toolPolicy || options.jit)) {
+            const partial = header(req, 'x-envoy-auth-partial-body') === 'true';
+            const inspection =
+                body === undefined || partial
+                    ? { toolCalls: [], traceparent: undefined, unreadable: TOO_LARGE }
+                    : inspect(body, {
+                          contentEncoding: header(req, 'content-encoding'),
+                          contentType: header(req, 'content-type'),
+                      });
+            if (inspection.unreadable) {
+                log(`lumoauth ext-authz: refused a request of ${caller.sub}: ${inspection.unreadable.message}`);
+                writeJson(res, inspection.unreadable.status, unreadableBody(inspection.unreadable));
+                return;
+            }
             if (!caller.traceparent && inspection.traceparent) {
                 const parsedTp = parseTraceparent(inspection.traceparent);
                 if (parsedTp) {

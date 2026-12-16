@@ -219,3 +219,27 @@ test('scope, capability and resource helpers', () => {
     assert.equal(normalizeResource('HTTPS://MCP.Example.com:443/mcp/'), 'https://mcp.example.com/mcp');
     assert.equal(protectedResourceMetadataUrl('https://x.example.com'), 'https://x.example.com/.well-known/oauth-protected-resource');
 });
+
+test('a token that cannot be checked is a 503 without the cause', async () => {
+    const { fetch } = fakeLumoAuth();
+    const auth = makeAuth({
+        auth: {
+            fetch: async (input, init) =>
+                String(input).endsWith('/.well-known/jwks.json') ? new Response('', { status: 502 }) : fetch(input, init),
+        },
+    });
+    const warned = [];
+    const { warn } = console;
+    console.warn = (...args) => warned.push(args.join(' '));
+    try {
+        const challenge = await refusal(auth.authenticate(request({ authorization: `Bearer ${makeToken()}` })));
+        assert.equal(challenge.status, 503);
+        assert.deepEqual(challenge.body, {
+            error: 'temporarily_unavailable',
+            error_description: 'The access token cannot be checked right now.',
+        });
+    } finally {
+        console.warn = warn;
+    }
+    assert.match(warned.join(), /HTTP 502/);
+});

@@ -20,6 +20,7 @@ import {
     inspect,
     refusedJitToolResult,
     refusedToolResult,
+    unreadableBody,
     type Inspection,
 } from './jsonrpc';
 import type { StdioBridge } from './stdio';
@@ -40,6 +41,8 @@ import type { StdioBridge } from './stdio';
  * - Binds each `Mcp-Session-Id` to the caller that opened it.
  * - With the tool policy on, refuses `tools/call` for tools LumoAuth does
  *   not allow and removes them from `tools/list` answers.
+ * - With the tool policy or `jit` on, refuses a request body that it cannot
+ *   read for certain, because no rule could be applied to it.
  */
 
 export interface ProxyOptions {
@@ -319,7 +322,15 @@ export function createSecureProxy(options: ProxyOptions): Server {
         const body = method === 'POST' ? await readBody(req, maxBody) : undefined;
         let inspection: Inspection | undefined;
         if (body && (options.toolPolicy || options.jit)) {
-            inspection = inspect(body.toString('utf8'));
+            inspection = inspect(body, {
+                contentEncoding: headerOf(req, 'content-encoding'),
+                contentType: headerOf(req, 'content-type'),
+            });
+            if (inspection.unreadable) {
+                log(`lumoauth: refused a request of ${caller.sub}: ${inspection.unreadable.message}`);
+                writeJson(res, inspection.unreadable.status, unreadableBody(inspection.unreadable));
+                return;
+            }
             if (!caller.traceparent && inspection.traceparent) {
                 const parsedTp = parseTraceparent(inspection.traceparent);
                 if (parsedTp) {

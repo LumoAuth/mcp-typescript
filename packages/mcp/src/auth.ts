@@ -24,6 +24,7 @@ import {
     lumoScopeChallenge,
     secureServerTools,
     type AuthorizationDetail,
+    type DelegatedCallPolicy,
     type GuardOptions,
     type SecureToolsOptions,
     type VaultToken,
@@ -133,6 +134,11 @@ export interface LumoMcpAuthOptions {
     authorizationServerMetadata?: boolean;
     /** Seconds to cache a per-tool decision. Default 30; 0 disables. */
     toolDecisionTtl?: number;
+    /**
+     * Who needs the grant for a tool when an agent acts for someone else:
+     * `'agent'` (default), `'both'` or `'subject'`. See {@link DelegatedCallPolicy}.
+     */
+    delegatedCalls?: DelegatedCallPolicy;
     /** Environment to read (default `process.env`). */
     env?: Record<string, string | undefined>;
 }
@@ -423,7 +429,10 @@ export class LumoMcpAuth {
 
     /** LumoAuth's per-tool decisions for this server. */
     toolPolicy(): ToolPolicy {
-        this.policy ??= new ToolPolicy(this, this.fetchFn, { cacheTtl: this.options.toolDecisionTtl });
+        this.policy ??= new ToolPolicy(this, this.fetchFn, {
+            cacheTtl: this.options.toolDecisionTtl,
+            delegatedCalls: this.options.delegatedCalls,
+        });
         return this.policy;
     }
 
@@ -563,9 +572,11 @@ export class LumoMcpAuth {
         } catch (error) {
             if (error instanceof AccessTokenError) {
                 if (error.code === 'jwks_fetch_failed') {
+                    // The cause is for the operator's log, not for the caller.
+                    console.warn('[lumoauth] an access token cannot be checked:', error.message);
                     throw new LumoAuthChallenge(503, undefined, {
                         error: 'temporarily_unavailable',
-                        error_description: error.message,
+                        error_description: 'The access token cannot be checked right now.',
                     });
                 }
                 const dpop = error.code === 'invalid_dpop_proof';

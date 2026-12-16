@@ -242,7 +242,7 @@ describe('MCP SDK v1 (Express)', () => {
 
         // Verify traceparent was forwarded to both /tools/authorize and /agents/me/connections/conn_github/token
         const authCall = fake.calls.authorize.find(
-            (c) => c.tool === 'githubIssue' && c.subject.id === 'user-delegator-7',
+            (c) => c.tool === 'githubIssue' && c.subject.type === 'agent' && c.subject.id === 'agent_agt_42',
         );
         assert.equal(authCall.traceparent, tp);
         assert.equal(fake.calls.vault.length, 1);

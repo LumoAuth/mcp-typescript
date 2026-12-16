@@ -286,10 +286,10 @@ With the policy on, the server asks LumoAuth about each tool. The server asks as
 **Every tool is denied until you grant it.** Set it up once:
 
 1. **Create the server's own application.** Open **Applications**, click **New application** and choose **Machine to machine**. Copy the **Client ID** and the **Client secret**, which is shown only once.
-2. **Allow the scope.** On the application's **Configuration** tab, set **Scopes** to `mcp:authorize`. The form also asks for a redirect URI, which this application does not use, so enter any `https://` URL. Click **Save configuration**.
+2. **Allow the scope.** On the application's **Configuration** tab, set **Scopes** to `mcp:authorize`. Click **Save configuration**.
 3. **Connect it to the MCP server.** Edit the server. In the step **Who may connect and how**, select the application under **Per-tool authorization**.
 4. **Give the server its credentials.** Set `LUMOAUTH_MCP_CLIENT_ID` and `LUMOAUTH_MCP_CLIENT_SECRET`, then restart it.
-5. **Grant access.** Open **Relationships**. Under **Namespaces**, create the namespace that you need, with the relation `invoke`. Then, under **Tuples**, add one relationship for each grant:
+5. **Grant access.** Open **Relationships**. Under **Tuples**, add one relationship for each grant. The namespaces and the relation `invoke` exist already:
 
    | To grant | Object namespace | Object ID | Relation | Subject |
    | --- | --- | --- | --- | --- |
@@ -297,6 +297,8 @@ With the policy on, the server asks LumoAuth about each tool. The server asks as
    | One tool | `mcp_tool` | `mcp_0123456789abcdef01234567/refund` | `invoke` | `agent` and the agent's id |
 
 Relationships are part of the Fine-grained authorization add-on. Without it, every tool is denied.
+
+When an agent acts for a person, LumoAuth is asked about **the agent**, because the agent makes the call. What the person allows is in the scopes of the token. Set `delegatedCalls: 'both'` in `lumoAuth({ … })` to need a grant for the agent and for the person, or `'subject'` to check the person only.
 
 Decisions are cached for 30 seconds (`toolDecisionTtl`). When LumoAuth cannot be reached, the tool is rejected.
 

@@ -234,9 +234,34 @@ export class ServerToken {
     }
 }
 
+/**
+ * Who needs the grant for a tool when an agent acts for someone else (the
+ * token names the acting agent in `act`):
+ *
+ * - `'agent'` (default): the acting agent, because it makes the call. What the
+ *   person allows is in the scopes of the token.
+ * - `'both'`: the acting agent and the subject of the token.
+ * - `'subject'`: the subject of the token only. The agent is not checked.
+ */
+export type DelegatedCallPolicy = 'agent' | 'both' | 'subject';
+
 export interface ToolPolicyOptions {
     /** Seconds to remember a decision. Default 30; 0 disables the cache. */
     cacheTtl?: number;
+    /** Who needs the grant when an agent acts for someone else. Default `'agent'`. */
+    delegatedCalls?: DelegatedCallPolicy;
+}
+
+type PolicySubject = { type: 'user' | 'agent'; id: string };
+
+/** Everyone whose grants a call of `caller` needs. All of them must be allowed. */
+function policySubjects(caller: LumoCaller, mode: DelegatedCallPolicy): PolicySubject[] {
+    const subject: PolicySubject = { type: caller.isAgent ? 'agent' : 'user', id: caller.sub };
+    // Only an agent can act with grants of its own. Any other actor (for
+    // example, a client that acts for the person) leaves the subject in charge.
+    if (mode === 'subject' || !caller.actor?.startsWith('agent_')) return [subject];
+    const actor: PolicySubject = { type: 'agent', id: caller.actor };
+    return mode === 'both' ? [actor, subject] : [actor];
 }
 
 /** LumoAuth's per-tool decisions, cached and failing closed. */
@@ -245,6 +270,7 @@ export class ToolPolicy {
     private readonly serverToken: ServerToken;
     private readonly serverId: string;
     private readonly ttlMs: number;
+    private readonly delegatedCalls: DelegatedCallPolicy;
     private readonly cache = new Map<string, { allowed: boolean; until: number }>();
     private readonly traceStore = new AsyncLocalStorage<string | undefined>();
 
@@ -264,6 +290,10 @@ export class ToolPolicy {
         }
         this.serverId = auth.serverId;
         this.ttlMs = (options.cacheTtl ?? 30) * 1000;
+        this.delegatedCalls = options.delegatedCalls ?? 'agent';
+        if (!['agent', 'both', 'subject'].includes(this.delegatedCalls)) {
+            throw new LumoAuthConfigError("delegatedCalls must be 'agent', 'both' or 'subject'.");
+        }
         this.serverToken = new ServerToken(`${auth.issuer}/oauth/token`, auth.clientId, auth.clientSecret, fetchFn);
         const tracedFetch: typeof globalThis.fetch = (input, init) => {
             const tp = this.traceStore.getStore();
@@ -284,16 +314,27 @@ export class ToolPolicy {
         });
     }
 
-    /** Whether LumoAuth lets `caller` run `tool`. Errors count as a refusal. */
+    /**
+     * Whether LumoAuth lets `caller` run `tool`. Errors count as a refusal.
+     *
+     * When an agent acts for someone else, the question is about the agent
+     * (see {@link ToolPolicyOptions.delegatedCalls}).
+     */
     async isAllowed(caller: LumoCaller, tool: string): Promise<boolean> {
-        const type = caller.isAgent ? 'agent' : 'user';
-        const key = `${type}\u0000${caller.sub}\u0000${tool}`;
+        for (const subject of policySubjects(caller, this.delegatedCalls)) {
+            if (!(await this.subjectIsAllowed(subject, tool, caller.traceparent))) return false;
+        }
+        return true;
+    }
+
+    private async subjectIsAllowed({ type, id }: PolicySubject, tool: string, traceparent?: string): Promise<boolean> {
+        const key = `${type}\u0000${id}\u0000${tool}`;
         const cached = this.cache.get(key);
         if (cached && cached.until > Date.now()) return cached.allowed;
 
         let allowed: boolean;
         try {
-            allowed = await this.decide(type, caller.sub, tool, caller.traceparent);
+            allowed = await this.decide(type, id, tool, traceparent);
         } catch (error) {
             console.warn(`[lumoauth] tool authorization failed for '${tool}', refusing:`, (error as Error).message);
             return false;
