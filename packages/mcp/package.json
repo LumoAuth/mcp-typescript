@@ -42,8 +42,8 @@
         "authorization"
     ],
     "dependencies": {
-        "@lumoauth/agent": "^1.2.0",
-        "@lumoauth/shared": "^1.2.0"
+        "@lumoauth/agent": "^1.2.0 || ^2.0.0",
+        "@lumoauth/shared": "^1.2.0 || ^2.0.0"
     },
     "devDependencies": {
         "@modelcontextprotocol/express": "^2.0.2",
