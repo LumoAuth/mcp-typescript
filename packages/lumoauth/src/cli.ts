@@ -5,7 +5,7 @@ import { allowedToolNames, createSecureProxy } from './proxy';
 import { StdioBridge } from './stdio';
 import { startUpstream, waitForUpstream } from './supervise';
 
-const VERSION = '2.0.0';
+const VERSION = '2.0.1';
 
 const HELP = `lumoauth: put LumoAuth in front of an MCP server
 
