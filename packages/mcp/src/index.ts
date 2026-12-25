@@ -25,6 +25,7 @@ export {
     headerValue,
     parseTraceparent,
     type LumoMcpAuthOptions,
+    type AuthenticateOptions,
     type LumoAuthInfo,
     type ProtectOptions,
     type LumoCaller,
@@ -53,10 +54,77 @@ export {
 export {
     DEFAULT_DPOP_ALGS,
     fetchRegistration,
+    readRegistration,
     registrationFromMetadata,
     registrationUrl,
     type Registration,
+    type RegistrationRead,
 } from './registration';
+export {
+    PINNED_TOOL_MEMBERS,
+    TOOL_HASH_FORM,
+    ToolDefinitionError,
+    canonicalToolDefinition,
+    toolDefinitionHash,
+} from './tool-hash';
+export {
+    MAX_GRANTABLE_TOOL_NAME_BYTES,
+    ToolInventory,
+    toolNameGrantRefusal,
+    toolNameGrantRefusalCode,
+    type PinState,
+    type ToolNameRefusalCode,
+} from './inventory';
+export { ServerKey } from './server-key';
+export {
+    LumoRuntime,
+    RuntimeCallError,
+    RuntimeEvents,
+    parseRuntimeConfig,
+    type CheckLevel,
+    type Logger,
+    type LogLevel,
+    type PolicyAnswer,
+    type PolicyQuestion,
+    type RefusalEvent,
+    type RefusalReason,
+    type RuntimeConfig,
+    type RuntimeEvent,
+    type RuntimeToolConfig,
+    type ToolEffect,
+    type ToolOutcome,
+    type ToolOutcomeEvent,
+    type ToolTier,
+} from './runtime';
+export {
+    APPROVAL_NOT_CONFIRMED_MESSAGE,
+    INACTIVE_TOKEN_MESSAGE,
+    KEY_REQUIRED_MESSAGE,
+    NOT_CONFIGURED_MESSAGE,
+    UNCHECKED_BODY_MESSAGE,
+    UNREACHABLE_MESSAGE,
+    authorizeToolCall,
+    checkToolRules,
+    filterToolList,
+    keyMissing,
+    policyAllowedNames,
+    policyMode,
+    redeemGrant,
+    reportToolOutcome,
+    requestCheckLevel,
+    toolCallsNeedingCare,
+    toolEffect,
+    type AmountSource,
+    type PolicyMode,
+    type ToolCall,
+    type ToolCallDecision,
+    type ToolList,
+    type ToolRefusal,
+    type ToolRules,
+} from './decision';
+export { CallDigestError, callAmount, callDigest, canonicalCall, decimalAmount, type CallAmount } from './call-digest';
+export { newTraceparent, requestTraceparent } from './trace';
+export { VERSION } from './version';
 export {
     matchingAudiences,
     normalizeResource,
@@ -87,7 +155,9 @@ export {
     type GuardOptions,
     type SecureToolsOptions,
     type DelegatedCallPolicy,
+    type ToolPolicyAnswer,
     type ToolPolicyOptions,
+    type ToolAccessContext,
     type VaultToken,
     type VaultTokenOptions,
 } from './tools';

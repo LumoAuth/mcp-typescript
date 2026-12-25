@@ -1,4 +1,5 @@
 // The real `lumoauth` binary against a fake LumoAuth served over HTTP.
+import '../../mcp/tests/network-guard.mjs';
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { createServer } from 'node:http';

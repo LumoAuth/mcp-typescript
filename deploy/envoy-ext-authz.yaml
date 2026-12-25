@@ -5,8 +5,12 @@
 #   the check service on    127.0.0.1:9001   npx lumoauth ext-authz --port 9001
 #   the MCP server on       127.0.0.1:8000   it checks no token itself
 #
+# Give the check service the server key of the MCP server in the environment
+# (LUMOAUTH_MCP_SERVER_KEY). It then confirms each token with LumoAuth and
+# follows the registration's switch for per-tool grants.
+#
 # Envoy buffers up to 64 KiB of each JSON-RPC request body (`with_request_body`)
-# so that the check service can apply LumoAuth's per-tool policy and `--jit` on
+# so that the check service can apply LumoAuth's per-tool grants and `--jit` on
 # `tools/call`. A longer body, or one that the check service cannot read as
 # JSON-RPC, is refused. On `200 OK`, Envoy sets the verified `x-lumoauth-*` and
 # `traceparent` headers of the answer on the upstream request.

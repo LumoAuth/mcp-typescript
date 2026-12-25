@@ -20,6 +20,12 @@ export interface Registration {
     dpopAlgs: string[];
     resourceName?: string;
     resourceDocumentation?: string;
+    /**
+     * `true` when the registration asks for a server key
+     * (`LUMOAUTH_MCP_SERVER_KEY`). A server without one then refuses every
+     * `tools/call`: without the key it cannot ask LumoAuth for a grant.
+     */
+    serverKeyRequired?: boolean;
 }
 
 /** The proof algorithms LumoAuth accepts (`McpServer::DPOP_PROOF_ALGS`). */
@@ -47,6 +53,7 @@ export function registrationFromMetadata(document: unknown): Registration {
         resourceName: typeof doc.resource_name === 'string' && doc.resource_name ? doc.resource_name : undefined,
         resourceDocumentation:
             typeof doc.resource_documentation === 'string' && doc.resource_documentation ? doc.resource_documentation : undefined,
+        serverKeyRequired: doc.lumoauth_server_key_required === true,
     };
 }
 
@@ -55,33 +62,63 @@ export function registrationUrl(issuer: string, serverId: string): string {
     return `${issuer.replace(/\/+$/, '')}/.well-known/oauth-protected-resource/mcp/${encodeURIComponent(serverId)}`;
 }
 
+/** What a read of the hosted registration document gave. */
+export type RegistrationRead =
+    | { state: 'ok'; registration: Registration }
+    /** HTTP 404: LumoAuth has no active MCP server with this id. */
+    | { state: 'gone' }
+    /** HTTP 400: the server is registered as Public, so LumoAuth issues no tokens for it. */
+    | { state: 'public' };
+
+/**
+ * Read the registration of `serverId`. Throws {@link LumoAuthNetworkError}
+ * when LumoAuth cannot be reached and {@link LumoAuthConfigError} for an
+ * answer that is not one of {@link RegistrationRead}.
+ *
+ * @param timeoutMs Give up after this time. Default: no limit.
+ */
+export async function readRegistration(
+    issuer: string,
+    serverId: string,
+    fetchFn: typeof globalThis.fetch = globalThis.fetch,
+    timeoutMs?: number,
+): Promise<RegistrationRead> {
+    const url = registrationUrl(issuer, serverId);
+    let response: Response;
+    try {
+        response = await fetchFn(url, {
+            headers: { Accept: 'application/json' },
+            ...(timeoutMs === undefined ? {} : { signal: AbortSignal.timeout(timeoutMs) }),
+        });
+    } catch (error) {
+        throw new LumoAuthNetworkError(`Cannot reach LumoAuth at ${url}: ${(error as Error).message}`, error);
+    }
+    if (response.status === 404) return { state: 'gone' };
+    if (response.status === 400) return { state: 'public' };
+    if (!response.ok) {
+        throw new LumoAuthConfigError(`LumoAuth answered HTTP ${response.status} for ${url}.`);
+    }
+    return { state: 'ok', registration: registrationFromMetadata(await response.json()) };
+}
+
 /** Fetch and read the registration of `serverId`. */
 export async function fetchRegistration(
     issuer: string,
     serverId: string,
     fetchFn: typeof globalThis.fetch = globalThis.fetch,
 ): Promise<Registration> {
-    const url = registrationUrl(issuer, serverId);
-    let response: Response;
-    try {
-        response = await fetchFn(url, { headers: { Accept: 'application/json' } });
-    } catch (error) {
-        throw new LumoAuthNetworkError(`Cannot reach LumoAuth at ${url}: ${(error as Error).message}`, error);
-    }
-    if (response.status === 404) {
+    const read = await readRegistration(issuer, serverId, fetchFn);
+    if (read.state === 'gone') {
         throw new LumoAuthConfigError(
             `LumoAuth has no active MCP server '${serverId}' at ${issuer}. Check LUMOAUTH_MCP_SERVER_ID and ` +
                 "LUMOAUTH_ORG_ID: the server id is shown on the server's page under AI Agents > MCP servers.",
         );
     }
-    if (response.status === 400) {
+    if (read.state === 'public') {
         throw new LumoAuthConfigError(
             `MCP server '${serverId}' is registered as Public, so LumoAuth issues no tokens for it. ` +
                 "Switch its authorization mode to 'OAuth 2.1 protected'.",
         );
     }
-    if (!response.ok) {
-        throw new LumoAuthConfigError(`LumoAuth answered HTTP ${response.status} for ${url}.`);
-    }
-    return registrationFromMetadata(await response.json());
+    return read.registration;
 }

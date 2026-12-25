@@ -10,7 +10,33 @@ import {
     McpModule,
 } from '@lumoauth/shared';
 import type { LumoAuthInfo, LumoCaller, LumoMcpAuth } from './auth';
-import { capabilityCovered, missingScopes } from './scopes';
+import { approvalSourceOf, approvalsOf } from './approval';
+import {
+    APPROVAL_NOT_CONFIRMED_MESSAGE,
+    authorizeToolCall,
+    checkToolRules,
+    filterToolList,
+    redeemGrant,
+    refusalEventOf,
+    reportToolOutcome,
+    type AmountSource,
+    type ToolCallDecision,
+    type ToolRules,
+} from './decision';
+import {
+    missingAuthorizationDetails,
+    normalizeAuthorizationDetails,
+    type AuthorizationDetail,
+} from './details';
+import type { LumoRuntime, PolicyAnswer, PolicyQuestion } from './runtime';
+import { missingScopes } from './scopes';
+
+export {
+    authorizationDetailCovered,
+    missingAuthorizationDetails,
+    normalizeAuthorizationDetails,
+    type AuthorizationDetail,
+} from './details';
 
 /**
  * Per-tool authorization, JIT/RAR step-up guards, and Token Vault helpers.
@@ -20,23 +46,15 @@ import { capabilityCovered, missingScopes } from './scopes';
  * relationships, ABAC rules, agent capabilities), asked through
  * `POST /orgs/{org}/api/v1/mcp/servers/{id}/tools/authorize`.
  *
- * The MCP server asks as itself, with its own client-credentials token
- * (scope `mcp:authorize`); it never forwards the caller's token, which the
+ * The MCP server asks as itself: with an assertion signed with its server
+ * key (`LUMOAUTH_MCP_SERVER_KEY`), or with its own client-credentials token
+ * (scope `mcp:authorize`). It never forwards the caller's token, which the
  * MCP specification forbids.
  */
 
 export const MCP_AUTHORIZE_SCOPE = 'mcp:authorize';
 
 const GUARD_OPTIONS_SYMBOL = Symbol.for('lumoauth.mcp.guardOptions');
-
-/** RFC 9396 Rich Authorization Requests entry. */
-export interface AuthorizationDetail {
-    type: string;
-    actions?: string[];
-    locations?: string[];
-    identifier?: string;
-    [key: string]: unknown;
-}
 
 /** Read the auth info from an SDK v1 `extra` or an SDK v2 `ctx`. */
 export function getAuthInfo(extraOrCtx: unknown): LumoAuthInfo | undefined {
@@ -61,6 +79,13 @@ export function getCaller(extraOrCtx: unknown): LumoCaller | undefined {
 
 /** Raised from a guarded tool handler; the SDKs turn it into an error result. */
 export class ToolAccessDeniedError extends Error {
+    /** The refusal reason of the decision (`ToolRefusal`), when a decision of this package refused the call. */
+    reason?: string;
+    /** With the reason `limit_exceeded`: seconds until the limit's window ends, when LumoAuth said so. */
+    retryAfter?: number;
+    /** With the reason `limit_exceeded`: the rule of LumoAuth that refused the call. */
+    limitId?: string;
+
     constructor(message: string, public readonly missingScopes: string[] = []) {
         super(message);
         this.name = 'ToolAccessDeniedError';
@@ -119,63 +144,6 @@ export class InsufficientAuthorizationDetailsError extends ToolAccessDeniedError
     }
 }
 
-export function normalizeAuthorizationDetails(
-    spec: string | AuthorizationDetail | AuthorizationDetail[],
-): AuthorizationDetail[] {
-    if (typeof spec === 'string') {
-        return [{ type: spec.trim() }];
-    }
-    const list = Array.isArray(spec) ? spec : [spec];
-    return list
-        .filter((item): item is AuthorizationDetail => typeof item === 'object' && item !== null && typeof item.type === 'string')
-        .map((item) => {
-            const clean: AuthorizationDetail = { type: item.type.trim() };
-            if (Array.isArray(item.actions) && item.actions.length > 0) {
-                clean.actions = item.actions.map((a) => String(a).trim()).filter(Boolean);
-            }
-            if (Array.isArray(item.locations) && item.locations.length > 0) {
-                clean.locations = item.locations.map((l) => String(l).trim()).filter(Boolean);
-            }
-            if (typeof item.identifier === 'string' && item.identifier.trim()) {
-                clean.identifier = item.identifier.trim();
-            }
-            return clean;
-        });
-}
-
-/** `true` when at least one entry in `granted` covers `required`. */
-export function authorizationDetailCovered(
-    required: AuthorizationDetail,
-    granted: readonly AuthorizationDetail[],
-): boolean {
-    return granted.some((entry) => {
-        if (!entry || typeof entry.type !== 'string') return false;
-        if (entry.type !== required.type && entry.type !== '*') return false;
-        if (Array.isArray(required.actions) && required.actions.length > 0) {
-            if (!Array.isArray(entry.actions)) return false;
-            const actionsSet = new Set(entry.actions.map(String));
-            if (!actionsSet.has('*') && !required.actions.every((a) => actionsSet.has(a))) return false;
-        }
-        if (Array.isArray(required.locations) && required.locations.length > 0) {
-            if (!Array.isArray(entry.locations)) return false;
-            const locSet = new Set(entry.locations.map(String));
-            if (!locSet.has('*') && !required.locations.every((l) => locSet.has(l))) return false;
-        }
-        if (typeof required.identifier === 'string' && required.identifier) {
-            if (entry.identifier !== required.identifier && entry.identifier !== '*') return false;
-        }
-        return true;
-    });
-}
-
-/** Return the entries of `required` that `granted` does not cover. */
-export function missingAuthorizationDetails(
-    required: readonly AuthorizationDetail[],
-    granted: readonly AuthorizationDetail[],
-): AuthorizationDetail[] {
-    return required.filter((req) => !authorizationDetailCovered(req, granted));
-}
-
 /** A cached client-credentials token for the MCP server's own client. */
 export class ServerToken {
     private token: string | undefined;
@@ -222,7 +190,7 @@ export class ServerToken {
             throw new LumoAuthConfigError(
                 this.scopes.length === 0
                     ? `LumoAuth refused the agent credentials for Token Vault (HTTP ${response.status}${reason}). ` +
-                          'Check AGENT_CLIENT_ID / AGENT_CLIENT_SECRET: the client ID and secret of an agent (agt_…).'
+                          'Check LUMOAUTH_AGENT_CLIENT_ID / LUMOAUTH_AGENT_CLIENT_SECRET: the client ID and secret of an agent (agt_…).'
                     : `LumoAuth refused the MCP server's client credentials (HTTP ${response.status}${reason}). Check ` +
                           'LUMOAUTH_MCP_CLIENT_ID / LUMOAUTH_MCP_CLIENT_SECRET and that the client has the mcp:authorize scope.',
             );
@@ -254,47 +222,104 @@ export interface ToolPolicyOptions {
 
 type PolicySubject = { type: 'user' | 'agent'; id: string };
 
-/** Everyone whose grants a call of `caller` needs. All of them must be allowed. */
-function policySubjects(caller: LumoCaller, mode: DelegatedCallPolicy): PolicySubject[] {
+/**
+ * The questions that a call of `caller` needs, in the order in which they
+ * are asked. All of them must be allowed.
+ *
+ * LumoAuth counts a call against its limit rules when it allows the
+ * question about an agent. With `'both'` the user's question comes first and
+ * the agent's last, so that a use is counted only when everything else
+ * allowed the call.
+ */
+function policyQuestions(caller: LumoCaller, mode: DelegatedCallPolicy, tool: string, approval?: 'verified'): PolicyQuestion[] {
     const subject: PolicySubject = { type: caller.isAgent ? 'agent' : 'user', id: caller.sub };
+    const base = approval ? { tool, approval } : { tool };
     // Only an agent can act with grants of its own. Any other actor (for
     // example, a client that acts for the person) leaves the subject in charge.
-    if (mode === 'subject' || !caller.actor?.startsWith('agent_')) return [subject];
+    if (!caller.actor?.startsWith('agent_')) return [{ subject, ...base }];
     const actor: PolicySubject = { type: 'agent', id: caller.actor };
-    return mode === 'both' ? [actor, subject] : [actor];
+    // The user for whom the agent acts: limit rules for each user count by it.
+    const agentQuestion: PolicyQuestion = { subject: actor, ...base, ...(caller.isAgent ? {} : { onBehalfOf: caller.sub }) };
+    if (mode === 'subject') {
+        // The question is about the user only. LumoAuth counts the limit
+        // rules of the acting agent when the question names it.
+        return [{ subject, ...base, ...(caller.isAgent ? {} : { actor }) }];
+    }
+    return mode === 'both' ? [{ subject, ...base }, agentQuestion] : [agentQuestion];
+}
+
+/** One answer of the per-tool policy. `failed`: LumoAuth could not be asked, which counts as a refusal. */
+export interface ToolPolicyAnswer {
+    allowed: boolean;
+    reason?: string;
+    failed?: boolean;
+    /** The record of an allowed decision at LumoAuth (`Lumo-Action-Id`), for the outcome report. */
+    actionId?: string;
+    /** With the reason `limit_exceeded`: LumoAuth's sentence for the caller. */
+    message?: string;
+    /** With the reason `limit_exceeded`: seconds until the limit's window ends. */
+    retryAfter?: number;
+    /** With the reason `limit_exceeded`: the rule that refused the call. */
+    limitId?: string;
+}
+
+/** What {@link ToolPolicy.check} may be told about one call. */
+export interface ToolPolicyCheckOptions {
+    /** The package found a person's approval for this call in the caller's token (a tool with the rule `ask`). */
+    approval?: 'verified';
+    /** The trace context of the request. Default: the caller's. */
+    traceparent?: string;
 }
 
 /** LumoAuth's per-tool decisions, cached and failing closed. */
 export class ToolPolicy {
-    private readonly mcp: McpModule;
-    private readonly serverToken: ServerToken;
+    private readonly mcp: McpModule | undefined;
+    private readonly serverToken: ServerToken | undefined;
+    private readonly runtime: LumoRuntime | undefined;
     private readonly serverId: string;
     private readonly ttlMs: number;
     private readonly delegatedCalls: DelegatedCallPolicy;
-    private readonly cache = new Map<string, { allowed: boolean; until: number }>();
+    private readonly now: () => number;
+    private readonly cache = new Map<string, { allowed: boolean; reason?: string; actionId?: string; until: number }>();
+    /**
+     * Answers to a question about a whole list. Only `tools/list` reads them.
+     * LumoAuth writes no audit entry for such a question, so a `tools/call`
+     * never relies on one: it asks about its tool, and LumoAuth records it.
+     */
+    private readonly listCache = new Map<string, { allowed: boolean; until: number }>();
     private readonly traceStore = new AsyncLocalStorage<string | undefined>();
 
     constructor(auth: LumoMcpAuth, fetchFn: typeof globalThis.fetch, options: ToolPolicyOptions = {}) {
         if (!auth.serverId) {
             throw new LumoAuthConfigError('The tool policy needs the registered MCP server id (LUMOAUTH_MCP_SERVER_ID).');
         }
-        if (!auth.orgId) {
-            throw new LumoAuthConfigError('The tool policy needs the organization (LUMOAUTH_ORG_ID).');
-        }
-        if (!auth.clientId || !auth.clientSecret) {
-            throw new LumoAuthConfigError(
-                'The tool policy asks LumoAuth as the MCP server itself. Set LUMOAUTH_MCP_CLIENT_ID and ' +
-                    'LUMOAUTH_MCP_CLIENT_SECRET to an OAuth client with the client_credentials grant and the ' +
-                    "mcp:authorize scope, and add that client under Per-tool authorization on the server's page.",
-            );
-        }
         this.serverId = auth.serverId;
+        this.now = auth.now;
         this.ttlMs = (options.cacheTtl ?? 30) * 1000;
         this.delegatedCalls = options.delegatedCalls ?? 'agent';
         if (!['agent', 'both', 'subject'].includes(this.delegatedCalls)) {
             throw new LumoAuthConfigError("delegatedCalls must be 'agent', 'both' or 'subject'.");
         }
-        this.serverToken = new ServerToken(`${auth.issuer}/oauth/token`, auth.clientId, auth.clientSecret, fetchFn);
+        // With a server key, the package asks with an assertion signed with
+        // that key. The key wins when client credentials are set too.
+        if (auth.runtime) {
+            this.runtime = auth.runtime;
+            return;
+        }
+        if (!auth.orgId) {
+            throw new LumoAuthConfigError('The tool policy needs the organization (LUMOAUTH_ORG_ID).');
+        }
+        if (!auth.clientId || !auth.clientSecret) {
+            throw new LumoAuthConfigError(
+                'The tool policy asks LumoAuth as the MCP server itself. Set LUMOAUTH_MCP_SERVER_KEY to the server key ' +
+                    '(the MCP server\'s page in the LumoAuth portal, "Server key"). The older way still works: set ' +
+                    'LUMOAUTH_MCP_CLIENT_ID and LUMOAUTH_MCP_CLIENT_SECRET to an OAuth client with the client_credentials ' +
+                    'grant and the mcp:authorize scope, and select that client when you edit the MCP server, under ' +
+                    '"Per-tool grants" ("Earlier set-up: an OAuth client instead of the server key").',
+            );
+        }
+        const serverToken = new ServerToken(`${auth.issuer}/oauth/token`, auth.clientId, auth.clientSecret, fetchFn);
+        this.serverToken = serverToken;
         const tracedFetch: typeof globalThis.fetch = (input, init) => {
             const tp = this.traceStore.getStore();
             if (!tp) return fetchFn(input, init);
@@ -309,7 +334,7 @@ export class ToolPolicy {
         this.mcp = new McpModule({
             baseUrl: auth.lumoauthUrl,
             orgId: auth.orgId,
-            token: () => this.serverToken.get(),
+            token: () => serverToken.get(),
             fetch: tracedFetch,
         });
     }
@@ -321,52 +346,156 @@ export class ToolPolicy {
      * (see {@link ToolPolicyOptions.delegatedCalls}).
      */
     async isAllowed(caller: LumoCaller, tool: string): Promise<boolean> {
-        for (const subject of policySubjects(caller, this.delegatedCalls)) {
-            if (!(await this.subjectIsAllowed(subject, tool, caller.traceparent))) return false;
-        }
-        return true;
+        return (await this.check(caller, tool)).allowed;
     }
 
-    private async subjectIsAllowed({ type, id }: PolicySubject, tool: string, traceparent?: string): Promise<boolean> {
-        const key = `${type}\u0000${id}\u0000${tool}`;
-        const cached = this.cache.get(key);
-        if (cached && cached.until > Date.now()) return cached.allowed;
-
-        let allowed: boolean;
-        try {
-            allowed = await this.decide(type, id, tool, traceparent);
-        } catch (error) {
-            console.warn(`[lumoauth] tool authorization failed for '${tool}', refusing:`, (error as Error).message);
-            return false;
+    /**
+     * As {@link isAllowed}, with LumoAuth's reason and whether LumoAuth could
+     * be asked at all. With a server key, an allowed answer carries the
+     * record of the decision (`actionId`): the last question's, which is the
+     * agent's when a call needs two.
+     */
+    async check(caller: LumoCaller, tool: string, options: ToolPolicyCheckOptions = {}): Promise<ToolPolicyAnswer> {
+        const traceparent = options.traceparent ?? caller.traceparent;
+        let last: ToolPolicyAnswer = { allowed: true };
+        for (const question of policyQuestions(caller, this.delegatedCalls, tool, options.approval)) {
+            last = await this.questionAnswer(question, traceparent);
+            if (!last.allowed) return last;
         }
-        if (this.ttlMs > 0) {
-            if (this.cache.size >= 10_000) this.cache.clear();
-            this.cache.set(key, { allowed, until: Date.now() + this.ttlMs });
+        return last;
+    }
+
+    /**
+     * The tools, of `names`, that LumoAuth lets `caller` run: for a
+     * `tools/list` answer. With a server key this is one question for the
+     * whole list, and LumoAuth writes no audit entries for it. Without one,
+     * each tool is asked on its own, 8 at a time. Errors count as a refusal.
+     */
+    async allowedTools(caller: LumoCaller, names: readonly string[]): Promise<Set<string>> {
+        const wanted = [...new Set(names.filter((name) => name !== ''))];
+        let allowed = new Set(wanted);
+        for (const question of policyQuestions(caller, this.delegatedCalls, '')) {
+            const answers = await this.subjectAnswers(question, [...allowed], caller.traceparent);
+            allowed = new Set([...allowed].filter((name) => answers.get(name) === true));
+            if (allowed.size === 0) break;
         }
         return allowed;
     }
 
-    private async decide(
-        type: 'user' | 'agent',
-        id: string,
-        tool: string,
-        traceparent?: string,
-    ): Promise<boolean> {
+    private cacheKey({ type, id }: PolicySubject, tool: string): string {
+        return `${type}\u0000${id}\u0000${tool}`;
+    }
+
+    /**
+     * Keep an answer for the next calls. An allowed answer is kept for
+     * `maxAge` seconds at most, and not at all when `maxAge` is 0: a limit
+     * rule then counts this tool, and LumoAuth must hear of every call. A
+     * refusal by a limit rule is never kept, because the limit may have
+     * room again a moment later.
+     */
+    /**
+     * The cache key of one question of the single form. The answer to a
+     * question with an approval is not the answer to the question without
+     * it, and what LumoAuth counts depends on the user and on the actor.
+     */
+    private questionKey(question: PolicyQuestion): string {
+        return [this.cacheKey(question.subject, question.tool), question.approval ?? '', question.onBehalfOf ?? '', question.actor?.id ?? ''].join('\u0000');
+    }
+
+    private remember(key: string, answer: PolicyAnswer): void {
+        if (!answer.allowed && answer.reason === 'limit_exceeded') return;
+        const ttl = answer.allowed && answer.maxAge !== undefined ? Math.min(this.ttlMs, answer.maxAge * 1000) : this.ttlMs;
+        if (ttl <= 0) return;
+        if (this.cache.size >= 10_000) this.cache.clear();
+        this.cache.set(key, { allowed: answer.allowed, reason: answer.reason, actionId: answer.actionId, until: this.now() + ttl });
+    }
+
+    /** The answer to one question of the single form, from the cache or from LumoAuth. */
+    private async questionAnswer(question: PolicyQuestion, traceparent?: string): Promise<ToolPolicyAnswer> {
+        const key = this.questionKey(question);
+        const cached = this.cache.get(key);
+        if (cached && cached.until > this.now()) return { allowed: cached.allowed, reason: cached.reason, actionId: cached.actionId };
+
+        let answer: PolicyAnswer;
+        try {
+            answer = await this.decide(question, traceparent);
+        } catch (error) {
+            console.warn(`[lumoauth] tool authorization failed for '${question.tool}', refusing:`, (error as Error).message);
+            return { allowed: false, failed: true };
+        }
+        this.remember(key, answer);
+        return {
+            allowed: answer.allowed,
+            reason: answer.reason,
+            actionId: answer.actionId,
+            message: answer.message,
+            retryAfter: answer.retryAfter,
+            limitId: answer.limitId,
+        };
+    }
+
+    /** The answers for a tool list. `template` is the question of one subject, without a tool. */
+    private async subjectAnswers(template: PolicyQuestion, names: string[], traceparent?: string): Promise<Map<string, boolean>> {
+        const { subject } = template;
+        const result = new Map<string, boolean>();
+        const open: string[] = [];
+        for (const name of names) {
+            const key = this.cacheKey(subject, name);
+            const decided = this.cache.get(this.questionKey({ ...template, tool: name }));
+            const listed = this.runtime ? this.listCache.get(key) : undefined;
+            if (decided && decided.until > this.now()) result.set(name, decided.allowed);
+            else if (listed && listed.until > this.now()) result.set(name, listed.allowed);
+            else open.push(name);
+        }
+        if (open.length === 0) return result;
+        if (!this.runtime) {
+            for (let i = 0; i < open.length; i += 8) {
+                await Promise.all(
+                    open.slice(i, i + 8).map(async (name) => {
+                        result.set(name, (await this.questionAnswer({ ...template, tool: name }, traceparent)).allowed);
+                    }),
+                );
+            }
+            return result;
+        }
+        try {
+            const answers = await this.runtime.authorizeBatch(subject, open, traceparent);
+            for (const name of open) {
+                const answer = answers.get(name) ?? { allowed: false };
+                if (this.ttlMs > 0) {
+                    if (this.listCache.size >= 10_000) this.listCache.clear();
+                    this.listCache.set(this.cacheKey(subject, name), { allowed: answer.allowed, until: this.now() + this.ttlMs });
+                }
+                result.set(name, answer.allowed);
+            }
+        } catch (error) {
+            console.warn('[lumoauth] tool authorization failed for a tool list, hiding the tools:', (error as Error).message);
+            for (const name of open) result.set(name, false);
+        }
+        return result;
+    }
+
+    private async decide(question: PolicyQuestion, traceparent?: string): Promise<PolicyAnswer> {
+        if (this.runtime) return this.runtime.authorize(question, traceparent);
+        // The earlier set-up (client credentials): the question has the
+        // earlier form, and LumoAuth's answer names no record.
+        const { subject, tool } = question;
+        const mcp = this.mcp as McpModule;
         const ask = () =>
             this.traceStore.run(traceparent, () =>
-                this.mcp.authorizeTool({
+                mcp.authorizeTool({
                     serverId: this.serverId,
-                    subject: { type, id },
+                    subject,
                     tool,
                 }),
             );
         try {
-            return (await ask()).allowed;
+            return { allowed: (await ask()).allowed };
         } catch (error) {
             if (!(error instanceof LumoAuthAuthenticationError)) throw error;
             // The cached server token was revoked or rotated: fetch a new one once.
-            this.serverToken.invalidate();
-            return (await ask()).allowed;
+            this.serverToken?.invalidate();
+            return { allowed: (await ask()).allowed };
         }
     }
 }
@@ -465,7 +594,7 @@ export class VaultClient {
             );
         } else {
             throw new LumoAuthConfigError(
-                'Token Vault gives tokens to agents only: set AGENT_CLIENT_ID and AGENT_CLIENT_SECRET (the agent ' +
+                'Token Vault gives tokens to agents only: set LUMOAUTH_AGENT_CLIENT_ID and LUMOAUTH_AGENT_CLIENT_SECRET (the agent ' +
                     'that this server acts as), or LUMOAUTH_AGENT_TOKEN, or pass agentTokenProvider. The MCP client ' +
                     'credentials (LUMOAUTH_MCP_CLIENT_ID) are for the per-tool policy only.',
             );
@@ -609,66 +738,49 @@ export class VaultClient {
     }
 }
 
-export interface GuardOptions {
-    /** Scopes the tool needs; a wildcard grant counts. */
-    scopes?: string[];
-    /** Only AI agents (with these capabilities, when given). */
-    agents?: boolean | string[];
-    /** Only human users; `'delegated'` also admits an agent acting for a user. */
-    users?: boolean | 'delegated';
-    /** Require a task-bound JIT grant (RFC 9396 `authorization_details`). */
-    jit?: string | AuthorizationDetail | AuthorizationDetail[];
-    /** Ask LumoAuth's per-tool policy. Default: on when the server's client credentials are set. */
-    policy?: boolean;
-    /** Run the handler when there is no auth info (stdio). Default `false`: refuse. */
-    allowUnauthenticated?: boolean;
+/** The rules of `guard()` for one tool. See {@link ToolRules} for the members. */
+export interface GuardOptions extends ToolRules {}
+
+function refusalError(tool: string, decision: ToolCallDecision): ToolAccessDeniedError {
+    const error = decision.missingDetails
+        ? new InsufficientAuthorizationDetailsError(tool, decision.missingDetails, decision.message, decision.jitTokenError)
+        : new ToolAccessDeniedError(decision.message ?? `Tool '${tool}' is refused.`, decision.missingScopes ?? []);
+    error.reason = decision.reason;
+    error.retryAfter = decision.retryAfter;
+    error.limitId = decision.limitId;
+    return error;
 }
 
-/** Synchronous local access checks (`scopes`, `agents`, `users`, and optional `jit`). */
-function checkLocalAccess(
-    tool: string,
-    caller: LumoCaller,
-    options: GuardOptions,
-    checkJit = true,
-): void {
-    if (options.scopes && options.scopes.length > 0) {
-        const missing = missingScopes(options.scopes, caller.scopes);
-        if (missing.length > 0) {
-            throw new ToolAccessDeniedError(`Tool '${tool}' needs the scope ${missing.join(', ')}.`, missing);
-        }
-    }
-    if (options.agents) {
-        const capabilities = Array.isArray(options.agents) ? options.agents : [];
-        if (!caller.isAgent || !capabilities.every((c) => capabilityCovered(c, caller.capabilities))) {
-            throw new ToolAccessDeniedError(`Tool '${tool}' is for AI agents with the required capabilities.`);
-        }
-    }
-    if (options.users) {
-        if (caller.isAgent || (caller.isDelegated && options.users !== 'delegated')) {
-            throw new ToolAccessDeniedError(`Tool '${tool}' can only be run by a person.`);
-        }
-    }
-    if (checkJit && options.jit) {
-        const required = normalizeAuthorizationDetails(options.jit);
-        const missing = missingAuthorizationDetails(required, caller.authorizationDetails);
-        if (missing.length > 0) {
-            throw new InsufficientAuthorizationDetailsError(tool, missing, undefined, caller.jitTokenError);
-        }
-    }
+/** The JSON-RPC id of the call that a handler runs for: SDK v1 `extra.requestId`, SDK v2 `ctx.mcpReq.id`. */
+function requestIdOf(extraOrCtx: unknown): string | number | undefined {
+    if (typeof extraOrCtx !== 'object' || extraOrCtx === null) return undefined;
+    const holder = extraOrCtx as { requestId?: unknown; mcpReq?: { id?: unknown } };
+    const id = holder.requestId ?? holder.mcpReq?.id;
+    return typeof id === 'string' || typeof id === 'number' ? id : undefined;
 }
 
 /**
  * Inside a tool handler: refuse the call unless the caller holds an approval
- * (JIT `authorization_details`) that covers `required`. Use it when the
+ * (JIT `authorization_details`) that covers `required`, and LumoAuth confirms
+ * that the approval is for this call and has a use left. Use it when the
  * approval depends on the call's arguments, e.g.
- * `ensureJit(extra, 'refund', { type: 'payment_initiation', actions: ['refund'], identifier: invoiceId })`.
- * Throws {@link InsufficientAuthorizationDetailsError}.
+ * `await ensureJit(extra, 'refund', { type: 'payment_initiation', actions: ['refund'], identifier: invoiceId })`.
+ *
+ * Call it in a tool of a server with `auth.secureTools(server)`, or in a
+ * handler of `auth.guard()`, and await it before the tool does its work. A
+ * caller without the approval makes the function throw at once
+ * ({@link InsufficientAuthorizationDetailsError}). So does a call outside a
+ * guard: the approval cannot be confirmed there, because only a guard has the
+ * call as the client sent it and can withhold a result. The returned promise
+ * rejects when LumoAuth does not confirm the approval (see `redeemGrant`). A
+ * handler that does not await the promise still fails: the guard withholds
+ * its result. But the work of the tool was then done already, so await it.
  */
 export function ensureJit(
     extraOrCtxOrCaller: unknown,
     tool: string,
     required: string | AuthorizationDetail | AuthorizationDetail[],
-): void {
+): Promise<void> {
     const caller =
         getCaller(extraOrCtxOrCaller) ??
         (typeof extraOrCtxOrCaller === 'object' && extraOrCtxOrCaller !== null && 'authorizationDetails' in extraOrCtxOrCaller
@@ -676,32 +788,136 @@ export function ensureJit(
             : undefined);
     const details = normalizeAuthorizationDetails(required);
     if (!caller) throw new InsufficientAuthorizationDetailsError(tool, details);
-    const missing = missingAuthorizationDetails(details, caller.authorizationDetails);
+    // Only the just-in-time grant of the X-LumoAuth-Jit-Token header counts.
+    const missing = missingAuthorizationDetails(details, approvalsOf(caller));
     if (missing.length > 0) {
-        throw new InsufficientAuthorizationDetailsError(tool, missing, undefined, caller.jitTokenError);
+        const error = new InsufficientAuthorizationDetailsError(tool, missing, undefined, caller.jitTokenError);
+        error.reason = 'approval_required';
+        throw error;
     }
+    // The call that the guard decided. Its name and its arguments are the
+    // ones of the client, whatever name this function was given.
+    const guarded = decidedCall.getStore();
+    if (!guarded) {
+        // No guard: nothing has the call as the client sent it, and nothing
+        // could withhold the result of a handler that does not await. The
+        // refusal is raised here and now, so that it cannot be missed.
+        const auth = approvalSourceOf(caller)?.auth;
+        auth?.noteOnce(
+            `ensure-jit-no-guard:${tool}`,
+            'error',
+            `ensureJit() for the tool '${tool}' ran in a handler without a guard, so LumoAuth cannot confirm the approval for the call. The call is refused. ` +
+                `Add auth.secureTools(server) where the McpServer is created, or wrap the handler with auth.guard('${tool}', handler).`,
+        );
+        auth?.runtime?.recordRefusal('approval_not_redeemed', tool);
+        const error = new ToolAccessDeniedError(APPROVAL_NOT_CONFIRMED_MESSAGE);
+        error.reason = 'approval_not_confirmed';
+        throw error;
+    }
+    const redemption = redeemInHandler(guarded, caller, details);
+    // The guard reads the result when the handler did not await it. A
+    // promise that nobody awaits must not end the process either.
+    const settled = redemption.then(
+        () => undefined,
+        (error: unknown) => error,
+    );
+    guarded.pending.push(settled);
+    return redemption;
 }
 
-/** The access checks of {@link GuardOptions} for one call. Throws when refused. */
+/** Step 6 for an approval that a guarded handler asked for with `ensureJit()`. Throws the refusal. */
+async function redeemInHandler(guarded: DecidedCall, caller: LumoCaller, required: AuthorizationDetail[]): Promise<void> {
+    const { auth, tool } = guarded;
+    const refusal = await redeemGrant({
+        auth,
+        caller,
+        tool,
+        arguments: guarded.arguments,
+        argumentsComplete: true,
+        required,
+        amount: guarded.rules.amount,
+        traceparent: guarded.decision.traceparent ?? caller.traceparent,
+        redeemed: guarded.decision.redeemed,
+    });
+    if (!refusal) return;
+    const event = refusalEventOf(refusal.reason);
+    if (event) auth.runtime?.recordRefusal(event, tool);
+    // The guard reports what became of the call.
+    throw refusalError(tool, refusal);
+}
+
+/** What a guard knows about one call besides the caller. */
+export interface ToolAccessContext {
+    /** The arguments of the call, as the client sent them when the guard has that form. */
+    arguments?: unknown;
+    /** The JSON-RPC id of the call. */
+    requestId?: string | number;
+    /** Reads the server's tool list into `auth.inventory` (see `ToolCall.loadTools`). */
+    loadTools?: () => Promise<void>;
+}
+
+/** The call that a guard has decided, while its handler runs. */
+interface DecidedCall {
+    auth: LumoMcpAuth;
+    tool: string;
+    /** The arguments that the decision used. */
+    arguments: unknown;
+    rules: GuardOptions;
+    decision: ToolCallDecision;
+    /** The redemptions that `ensureJit()` started in the handler: each resolves to `undefined` or to the refusal. */
+    pending: Promise<unknown>[];
+}
+
+const decidedCall = new AsyncLocalStorage<DecidedCall>();
+
+/** The `tools/call` request that `secureTools()` saw before the SDK validated its arguments. */
+const wireCall = new AsyncLocalStorage<{ name: unknown; arguments: unknown; id: unknown }>();
+
+/**
+ * The access checks for one call: tool pinning, the stop check, LumoAuth's
+ * per-tool policy, the rules of {@link GuardOptions} and the approval of the
+ * call, in the order of `authorizeToolCall`. Throws when the call is refused.
+ *
+ * Returns the decision, or `undefined` when an outer guard decided this call
+ * already and only the rules of this guard were checked.
+ */
 export async function checkToolAccess(
     auth: LumoMcpAuth,
     tool: string,
     extraOrCtx: unknown,
     options: GuardOptions,
-): Promise<void> {
+    context: ToolAccessContext = {},
+): Promise<ToolCallDecision | undefined> {
     const info = getAuthInfo(extraOrCtx);
-    if (!info) {
-        if (options.allowUnauthenticated) return;
-        throw new ToolAccessDeniedError(
-            `Tool '${tool}' needs a verified caller. Put auth.protect() in front of the MCP endpoint.`,
-        );
+    const outer = decidedCall.getStore();
+    if (outer && outer.auth === auth && outer.tool === tool) {
+        // A guard() inside secureTools(): the outer guard decided this call
+        // and redeemed its approvals. Only this guard's own rules are left,
+        // and an approval that only this guard asks for.
+        const local = info ? checkToolRules(tool, info.extra.caller, options) : undefined;
+        if (local) throw refusalError(tool, local);
+        if (info && options.jit) {
+            await redeemInHandler(outer, info.extra.caller, normalizeAuthorizationDetails(options.jit));
+        }
+        return undefined;
     }
-    const caller = info.extra.caller;
-    checkLocalAccess(tool, caller, options, true);
-    const policy = options.policy ?? auth.hasToolPolicy;
-    if (policy && !(await auth.toolPolicy().isAllowed(caller, tool))) {
-        throw new ToolAccessDeniedError(`LumoAuth policy does not allow this caller to run '${tool}'.`);
-    }
+    const decision = await authorizeToolCall({
+        auth,
+        tool,
+        info,
+        arguments: context.arguments,
+        requestId: context.requestId ?? requestIdOf(extraOrCtx),
+        rules: options,
+        loadTools: context.loadTools,
+    });
+    if (!decision.allowed) throw refusalError(tool, decision);
+    return decision;
+}
+
+/** The class of a failure for the outcome report. Never the message. */
+function failureClass(error: unknown): string {
+    const name = typeof error === 'object' && error !== null ? (error as { name?: unknown }).name : undefined;
+    return name === 'TimeoutError' || name === 'AbortError' ? 'timeout' : 'exception';
 }
 
 // The SDK callbacks are `(args, extra)` or `(extra)`; the last argument is
@@ -715,20 +931,81 @@ export function guardHandler<H extends Handler>(
     tool: string,
     handler: H,
     options: GuardOptions = {},
+    /** Reads the tool list of the handler's server; `secureTools()` passes it. */
+    loadTools?: (extraOrCtx: unknown) => Promise<void>,
 ): H {
+    auth.toolChecksInstalled = true;
     const existing = (handler as unknown as Record<symbol, GuardOptions | undefined>)[GUARD_OPTIONS_SYMBOL];
     const mergedOptions: GuardOptions = existing ? { ...existing, ...options } : options;
     const guarded = async (...args: unknown[]) => {
-        await checkToolAccess(auth, tool, args[args.length - 1], mergedOptions);
-        return handler(...args);
+        const extra = args[args.length - 1];
+        // The arguments as the client sent them, when secureTools() saw the
+        // request. The SDK hands a handler its validated form, which can
+        // differ (defaults, members that the schema does not name).
+        const sent = wireCall.getStore();
+        const wire = sent && sent.name === tool ? sent : undefined;
+        const decision = await checkToolAccess(auth, tool, extra, mergedOptions, {
+            arguments: wire ? wire.arguments : args.length > 1 ? args[0] : undefined,
+            requestId: wire && (typeof wire.id === 'string' || typeof wire.id === 'number') ? wire.id : undefined,
+            loadTools: loadTools ? () => loadTools(extra) : undefined,
+        });
+        // An outer guard decided this call: it also reports the outcome.
+        if (!decision) return handler(...args);
+
+        const call: DecidedCall = { auth, tool, arguments: decision.callArguments, rules: mergedOptions, decision, pending: [] };
+        const started = performance.now();
+        const elapsed = () => performance.now() - started;
+        let result: unknown;
+        try {
+            result = await decidedCall.run(call, () => handler(...args));
+        } catch (error) {
+            // A refusal that the handler raised (ensureJit) means that the
+            // tool did not do its work.
+            const refusal = error instanceof ToolAccessDeniedError ? error : undefined;
+            reportToolOutcome(
+                auth,
+                tool,
+                decision,
+                refusal ? { outcome: 'not_run', errorCode: refusal.reason ?? 'access_denied' } : { outcome: 'failed', durationMs: elapsed(), errorCode: failureClass(error) },
+            );
+            throw error;
+        }
+        const durationMs = elapsed();
+        // An ensureJit() that the handler did not await: LumoAuth's answer
+        // still counts, and the result is withheld when it was a refusal.
+        const unconfirmed = (await Promise.all(call.pending)).find((entry) => entry !== undefined);
+        if (unconfirmed !== undefined) {
+            auth.noteOnce(
+                `ensure-jit-not-awaited:${tool}`,
+                'error',
+                `The handler of the tool '${tool}' did not await ensureJit(), and LumoAuth then did not confirm the approval of a call. ` +
+                    'The result was withheld, but the tool had run. Write "await ensureJit(…)" before the tool does its work.',
+            );
+            reportToolOutcome(auth, tool, decision, {
+                outcome: 'failed',
+                durationMs,
+                errorCode: unconfirmed instanceof ToolAccessDeniedError && unconfirmed.reason ? unconfirmed.reason : 'exception',
+            });
+            throw unconfirmed;
+        }
+        const failed = typeof result === 'object' && result !== null && (result as { isError?: unknown }).isError === true;
+        reportToolOutcome(auth, tool, decision, failed ? { outcome: 'failed', durationMs, errorCode: 'tool_error' } : { outcome: 'succeeded', durationMs });
+        return result;
     };
     (guarded as unknown as Record<symbol, GuardOptions>)[GUARD_OPTIONS_SYMBOL] = mergedOptions;
     return guarded as unknown as H;
 }
 
-export interface SecureToolsOptions extends Omit<GuardOptions, 'scopes' | 'jit'> {
+export interface SecureToolsOptions extends Omit<GuardOptions, 'scopes' | 'jit' | 'amount'> {
     /** Scopes per tool name. */
     scopes?: Record<string, string[]>;
+    /**
+     * Per tool name: the amount and the currency of a call, for an approval
+     * that carries an amount, e.g.
+     * `{ refund: (args) => ({ amount: args.amount, currency: args.currency }) }`.
+     * See `ToolRules.amount`.
+     */
+    amount?: Record<string, AmountSource>;
     /** JIT / RAR `authorization_details` requirement per tool name, or a default for all tools. */
     jit?:
         | string
@@ -737,7 +1014,8 @@ export interface SecureToolsOptions extends Omit<GuardOptions, 'scopes' | 'jit'>
         | Record<string, string | AuthorizationDetail | AuthorizationDetail[]>;
     /**
      * Also filter `tools/list` responses so callers only see tools they are
-     * permitted to run. Default `true`.
+     * permitted to run. Default `true`. Tool pinning hides unapproved tools
+     * in the mode `enforce` whatever this option says.
      */
     filterList?: boolean;
     /**
@@ -760,27 +1038,67 @@ function resolveToolJit(
     return (jitOption as Record<string, string | AuthorizationDetail | AuthorizationDetail[]>)[toolName];
 }
 
+type ListResult = { tools?: unknown[]; nextCursor?: unknown } | undefined;
+type ListHandler = (request: unknown, extra: unknown) => Promise<unknown>;
+
+interface SdkServerLike {
+    registerTool?: (name: string, config: unknown, callback: Handler) => unknown;
+    tool?: (name: string, ...rest: unknown[]) => unknown;
+    setToolRequestHandlers?: () => void;
+    _registeredTools?: Record<
+        string,
+        {
+            handler?: Handler;
+            update?: (updates: { callback: Handler }) => void;
+        }
+    >;
+    server?: {
+        _requestHandlers?: Map<string, ListHandler>;
+        /** SDK v2: the codec of the negotiated protocol revision. */
+        _negotiatedWireCodec?: () => { encodeResult?: (method: string, result: unknown) => unknown };
+    };
+}
+
+/**
+ * The tools of a `tools/list` result as a client receives them: what the
+ * hash of a tool definition covers. SDK v2 changes a result on its way out
+ * (for a client of the 2025 revisions it wraps an `outputSchema` whose root
+ * is not an object), and JSON drops members that are `undefined`.
+ */
+function wireToolList(target: SdkServerLike, result: { tools: unknown[] }): unknown[] {
+    let tools: unknown = result.tools;
+    try {
+        const codec = target.server?._negotiatedWireCodec?.();
+        if (codec && typeof codec.encodeResult === 'function') {
+            const encoded = codec.encodeResult('tools/list', result) as { tools?: unknown } | undefined;
+            if (Array.isArray(encoded?.tools) && encoded.tools.length === result.tools.length) tools = encoded.tools;
+        }
+    } catch {
+        tools = result.tools;
+    }
+    try {
+        const wire: unknown = JSON.parse(JSON.stringify(tools));
+        if (Array.isArray(wire) && wire.length === result.tools.length) return wire;
+    } catch {
+        // A definition that JSON cannot carry has no hash either.
+    }
+    return result.tools;
+}
+
 /**
  * Guard every tool on `server` (`registerTool` and the older `tool()` of SDK v1,
  * plus any tools already registered before `secureServerTools` was called) and
  * filter `tools/list` responses so unauthorized tools are hidden.
+ *
+ * With a server key, this is also the line that pins the tools: every
+ * definition is hashed as a client receives it, the list is reported to
+ * LumoAuth, and in the mode `enforce` a tool that is not approved is left
+ * out of `tools/list` and its calls are refused.
  */
 export function secureServerTools<S extends object>(auth: LumoMcpAuth, server: S, options: SecureToolsOptions = {}): S {
-    const target = server as {
-        registerTool?: (name: string, config: unknown, callback: Handler) => unknown;
-        tool?: (name: string, ...rest: unknown[]) => unknown;
-        setToolRequestHandlers?: () => void;
-        _registeredTools?: Record<
-            string,
-            {
-                handler?: Handler;
-                update?: (updates: { callback: Handler }) => void;
-            }
-        >;
-        server?: {
-            _requestHandlers?: Map<string, (request: unknown, extra: unknown) => Promise<unknown>>;
-        };
-    };
+    const target = server as SdkServerLike;
+    auth.toolChecksInstalled = true;
+    auth.allToolsSecured = true;
 
     const toolOptionsMap = new Map<string, GuardOptions>();
 
@@ -793,81 +1111,88 @@ export function secureServerTools<S extends object>(auth: LumoMcpAuth, server: S
             ...attached,
             scopes: options.scopes?.[name] ?? attached?.scopes,
             jit: resolveToolJit(options.jit, name) ?? attached?.jit,
+            amount: (options.amount && Object.prototype.hasOwnProperty.call(options.amount, name) ? options.amount[name] : undefined) ?? attached?.amount,
         };
         toolOptionsMap.set(name, combined);
         return combined;
     };
 
-    let listHandlerWrapped = false;
+    let originalList: ListHandler | undefined;
     const ensureListFilterInstalled = () => {
-        if (listHandlerWrapped || options.filterList === false) return;
+        if (originalList) return;
         const handlers = target.server?._requestHandlers;
         if (!handlers) return;
-        let originalList = handlers.get('tools/list');
-        if (!originalList && typeof target.setToolRequestHandlers === 'function') {
+        let found = handlers.get('tools/list');
+        if (!found && typeof target.setToolRequestHandlers === 'function') {
             try {
                 target.setToolRequestHandlers();
-                originalList = handlers.get('tools/list');
+                found = handlers.get('tools/list');
             } catch {
                 // Will retry on first tool registration
             }
         }
-        if (!originalList) return;
-        listHandlerWrapped = true;
+        if (!found) return;
+        const listTools = found;
+        originalList = listTools;
+
+        // Keep each tools/call as the client sent it while its handler runs:
+        // the digest of a call that needs an approval is computed over the
+        // arguments that were sent, not over the form that the SDK validated.
+        const callTool = handlers.get('tools/call');
+        if (callTool) {
+            handlers.set('tools/call', (request: unknown, extra: unknown) => {
+                const { id, params } = (request ?? {}) as { id?: unknown; params?: { name?: unknown; arguments?: unknown } | null };
+                return wireCall.run({ name: params?.name, arguments: params?.arguments, id }, () => callTool(request, extra));
+            });
+        }
 
         handlers.set('tools/list', async (request: unknown, extra: unknown) => {
-            const result = (await originalList!(request, extra)) as { tools?: Array<{ name?: string }> } | undefined;
-            if (!result || !Array.isArray(result.tools) || result.tools.length === 0) {
-                return result;
-            }
+            const result = (await listTools(request, extra)) as ListResult;
+            if (!result || !Array.isArray(result.tools)) return result;
+            const tools = result.tools;
+            const wire = wireToolList(target, { tools });
+            const cursor = (request as { params?: { cursor?: unknown } } | undefined)?.params?.cursor;
+            const complete = result.nextCursor === undefined && cursor === undefined;
             const info = getAuthInfo(extra);
-            if (!info) {
-                return options.allowUnauthenticated ? result : { ...result, tools: [] };
-            }
-            const caller = info.extra.caller;
 
-            // 1. Synchronous local checks (scopes, agents, users, and optional JIT)
-            const localSurvivors: Array<{ name?: string }> = [];
-            const needsPolicyCheck: string[] = [];
-            for (const tool of result.tools) {
-                const name = typeof tool.name === 'string' ? tool.name : '';
-                if (!name) continue;
-                const opts = toolOptionsMap.get(name) ?? guardOptions(name);
-                try {
-                    checkLocalAccess(name, caller, opts, Boolean(options.hideJitUntilGranted));
-                } catch {
-                    continue;
-                }
-                localSurvivors.push(tool);
-                if (opts.policy ?? auth.hasToolPolicy) {
-                    needsPolicyCheck.push(name);
-                }
+            let shown: unknown[];
+            if (options.filterList === false) {
+                // Only tool pinning applies: it hides unapproved tools in the mode `enforce`.
+                shown = auth.inventory.screen(wire, { complete });
+                if (auth.runtime && !auth.runtime.config) shown = [];
+            } else {
+                shown = await filterToolList({
+                    auth,
+                    info,
+                    tools: wire,
+                    complete,
+                    rulesFor: (name) => toolOptionsMap.get(name) ?? guardOptions(name),
+                    allowUnauthenticated: options.allowUnauthenticated,
+                    hideJitUntilGranted: options.hideJitUntilGranted,
+                });
             }
-
-            if (needsPolicyCheck.length === 0) {
-                return { ...result, tools: localSurvivors };
-            }
-
-            // 2. Remote per-tool Zanzibar checks (bounded concurrency 8, fail closed)
-            const policy = auth.toolPolicy();
-            const allowedPolicy = new Set<string>();
-            for (let i = 0; i < needsPolicyCheck.length; i += 8) {
-                await Promise.all(
-                    needsPolicyCheck.slice(i, i + 8).map(async (name) => {
-                        if (await policy.isAllowed(caller, name)) {
-                            allowedPolicy.add(name);
-                        }
-                    }),
-                );
-            }
-
-            const policyCheckedSet = new Set(needsPolicyCheck);
-            const filtered = localSurvivors.filter((tool) => {
-                const name = tool.name!;
-                return !policyCheckedSet.has(name) || allowedPolicy.has(name);
-            });
-            return { ...result, tools: filtered };
+            if (shown.length === tools.length) return result;
+            // The SDK sends its own objects: keep those whose wire form passed.
+            const kept = new Set(shown);
+            return { ...result, tools: tools.filter((_, index) => kept.has(wire[index])) };
         });
+    };
+
+    /** Read this server's tool list into the inventory, for a call that arrives before any list. */
+    const loadTools = async (extra: unknown): Promise<void> => {
+        ensureListFilterInstalled();
+        if (!originalList) return;
+        const meta = (extra as { mcpReq?: { _meta?: unknown } } | undefined)?.mcpReq?._meta;
+        const request = {
+            jsonrpc: '2.0',
+            id: 'lumoauth-inventory',
+            method: 'tools/list',
+            params: meta === undefined ? {} : { _meta: meta },
+        };
+        const result = (await originalList(request, extra)) as ListResult;
+        if (result && Array.isArray(result.tools)) {
+            auth.inventory.observe(wireToolList(target, { tools: result.tools }), { complete: result.nextCursor === undefined });
+        }
     };
 
     // Wrap any tools that were already registered before secureServerTools() was called
@@ -875,7 +1200,7 @@ export function secureServerTools<S extends object>(auth: LumoMcpAuth, server: S
         for (const [name, entry] of Object.entries(target._registeredTools)) {
             if (entry && typeof entry.handler === 'function' && typeof entry.update === 'function') {
                 const opts = guardOptions(name, entry.handler);
-                entry.update({ callback: guardHandler(auth, name, entry.handler, opts) });
+                entry.update({ callback: guardHandler(auth, name, entry.handler, opts, loadTools) });
             }
         }
     }
@@ -886,7 +1211,7 @@ export function secureServerTools<S extends object>(auth: LumoMcpAuth, server: S
         const register = target.registerTool.bind(server);
         target.registerTool = (name, config, callback) => {
             const opts = guardOptions(name, callback);
-            const res = register(name, config, guardHandler(auth, name, callback, opts));
+            const res = register(name, config, guardHandler(auth, name, callback, opts, loadTools));
             ensureListFilterInstalled();
             return res;
         };
@@ -897,7 +1222,7 @@ export function secureServerTools<S extends object>(auth: LumoMcpAuth, server: S
             const callback = rest.pop();
             if (typeof callback !== 'function') return legacy(name, ...rest, callback);
             const opts = guardOptions(name, callback as Handler);
-            const res = legacy(name, ...rest, guardHandler(auth, name, callback as Handler, opts));
+            const res = legacy(name, ...rest, guardHandler(auth, name, callback as Handler, opts, loadTools));
             ensureListFilterInstalled();
             return res;
         };

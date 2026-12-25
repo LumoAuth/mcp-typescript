@@ -1,5 +1,6 @@
 // A request whose body the per-tool rules cannot read never reaches the MCP
 // server: `lumoauth secure` and `lumoauth ext-authz` refuse it.
+import '../../mcp/tests/network-guard.mjs';
 import assert from 'node:assert/strict';
 import { createServer, request } from 'node:http';
 import { gzipSync } from 'node:zlib';

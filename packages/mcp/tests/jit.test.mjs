@@ -1,10 +1,12 @@
 // The JIT token that LumoAuth issues for an approved request, in the
 // X-LumoAuth-Jit-Token header: what is accepted and what is refused.
+import './network-guard.mjs';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
     InsufficientAuthorizationDetailsError,
     JitTokenError,
+    ToolAccessDeniedError,
     ensureJit,
     lumoAuth,
     verifyJitToken,
@@ -125,13 +127,10 @@ test('verifyJitToken: the claims of an approval', async () => {
     );
 });
 
-test('ensureJit: record-bound approvals inside a handler', async () => {
+test('ensureJit: an approval for another record is refused with the hint', async () => {
     const approval = makeJitToken({ permissions: { authorization_details: [{ ...WIRE, identifier: 'INV-1' }] } });
     const caller = await callerFor(agentToken(), approval);
-    ensureJit(caller, 'wire', { ...WIRE, identifier: 'INV-1' });
     assert.throws(() => ensureJit(caller, 'wire', { ...WIRE, identifier: 'INV-2' }), InsufficientAuthorizationDetailsError);
-    const extra = { authInfo: { extra: { caller } } };
-    ensureJit(extra, 'wire', { ...WIRE, identifier: 'INV-1' });
 
     const refused = await callerFor(agentToken(), makeJitToken({ aud: 'other' }));
     assert.throws(
@@ -140,6 +139,16 @@ test('ensureJit: record-bound approvals inside a handler', async () => {
             error instanceof InsufficientAuthorizationDetailsError &&
             /X-LumoAuth-Jit-Token header was not accepted: the JIT token is for another organization/.test(error.message),
     );
+});
+
+test('ensureJit outside secureTools() and guard(): refused at once, also for a caller with the approval, because nothing could confirm it', async () => {
+    const approval = makeJitToken({ permissions: { authorization_details: [{ ...WIRE, identifier: 'INV-1' }] } });
+    const caller = await callerFor(agentToken(), approval);
+    const notConfirmed = (error) =>
+        error instanceof ToolAccessDeniedError && error.reason === 'approval_not_confirmed' && /LumoAuth did not confirm the approval/.test(error.message);
+    // The refusal is thrown by the call itself, so a handler that does not await it cannot miss it.
+    assert.throws(() => ensureJit(caller, 'wire', { ...WIRE, identifier: 'INV-1' }), notConfirmed);
+    assert.throws(() => ensureJit({ authInfo: { extra: { caller } } }, 'wire', { ...WIRE, identifier: 'INV-1' }), notConfirmed);
 });
 
 test('the hint is one object, as LumoAuth and POST /jit/request use it', () => {

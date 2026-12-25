@@ -2,8 +2,8 @@
 # There is no published image: build it from this repository and push it to
 # your own registry, for example
 #
-#   docker build -t registry.example.com/lumoauth-mcp:1.4.0 .
-#   docker run --rm registry.example.com/lumoauth-mcp:1.4.0 --help
+#   docker build -t registry.example.com/lumoauth-mcp:2.1.0 .
+#   docker run --rm registry.example.com/lumoauth-mcp:2.1.0 --help
 FROM node:22-alpine AS builder
 WORKDIR /build
 

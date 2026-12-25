@@ -1,11 +1,13 @@
 import { parseArgs } from 'node:util';
-import { lumoAuth, type AuthorizationDetail, type DelegatedCallPolicy, type LumoMcpAuth } from '@lumoauth/mcp';
+import { KEY_REQUIRED_MESSAGE, lumoAuth, type AuthorizationDetail, type DelegatedCallPolicy, type LumoMcpAuth } from '@lumoauth/mcp';
 import { createExtAuthzServer } from './ext-authz';
-import { allowedToolNames, createSecureProxy } from './proxy';
+import type { AmountArguments } from './outcomes';
+import { createSecureProxy } from './proxy';
 import { StdioBridge } from './stdio';
 import { startUpstream, waitForUpstream } from './supervise';
+import { readUpstreamToolsAsClient } from './upstream-tools';
 
-const VERSION = '2.0.1';
+const VERSION = '2.1.0';
 
 const HELP = `lumoauth: put LumoAuth in front of an MCP server
 
@@ -18,12 +20,29 @@ Usage:
 Commands:
   secure     Serve the MCP server over HTTP behind LumoAuth: OAuth discovery,
              token checks (Bearer and DPoP) and LumoAuth's per-tool policy.
+             With a server key: stop checks and tool pinning too.
              The server's own code does not change.
   ext-authz  Run as an Envoy HTTP ext_authz check server for Kubernetes / service
              mesh deployments, returning 200 OK with X-LumoAuth-* headers or
              401/403 RFC 9728 challenges.
   check      Show what LumoAuth's registration says, the discovery document
-             and the 401 challenge, then exit.
+             and the 401 challenge, and whether LumoAuth accepts the server
+             key. Then exit: 0 when all is well, 1 when something is not.
+
+Server key:
+  LUMOAUTH_MCP_SERVER_KEY  The key of the MCP server (lmsk_...), from the server's
+             page in the LumoAuth portal ("Server key"). It is read from the
+             environment only. There is no flag for it, because a flag shows
+             in the process list of the machine. With the key:
+             - LumoAuth confirms each token, so a stopped agent, a blocked user
+               or a revoked token loses access within seconds (stop checks);
+             - the tools are pinned: a tool whose definition is new or changed
+               is withheld until an administrator approves it (mode enforce),
+               or only reported (mode record);
+             - the per-tool policy follows the switch on the registration;
+             - a changed registration applies within a minute, without a restart;
+             - LumoAuth learns what became of each tool call that it allowed
+               (see --no-outcome-reports).
 
 Options:
   --org <slug>           Organization (LUMOAUTH_ORG_ID)
@@ -43,12 +62,29 @@ Options:
                          removes a path prefix, e.g. https://gw.example.com/invoices
   --scope <scope>        A scope every request needs; repeat for more
   --public <path>        Forward this path without a token (health checks); repeatable
-  --jit <tool=type[:a]>  Require a JIT/RAR grant for a tool (e.g. refund=payment:refund); repeatable
+  --jit <tool=type[:a]>  Require a JIT/RAR grant for a tool (e.g. refund=payment:refund); repeatable.
+                         LumoAuth confirms the approval for each call before the tool runs
+  --jit-amount <tool=amountArg,currencyArg>
+                         The arguments of a tool that hold the amount and the currency of a
+                         call (e.g. refund=amount,currency); repeatable. LumoAuth then
+                         refuses a call above the approved amount
   --vault <slug=conn>    Inject X-LumoAuth-Vault-<Slug>-Token from Token Vault; repeatable.
-                         Needs an agent: AGENT_CLIENT_ID and AGENT_CLIENT_SECRET,
-                         or LUMOAUTH_AGENT_TOKEN
-  --tool-policy          Require LumoAuth's per-tool policy (LUMOAUTH_MCP_CLIENT_ID and _SECRET)
-  --no-tool-policy       Do not ask LumoAuth about tools
+                         Needs an agent: LUMOAUTH_AGENT_CLIENT_ID and
+                         LUMOAUTH_AGENT_CLIENT_SECRET, or LUMOAUTH_AGENT_TOKEN
+  --tool-policy          Always ask LumoAuth's per-tool policy, whatever the registration
+                         says (needs the server key, or LUMOAUTH_MCP_CLIENT_ID and _SECRET)
+  --no-tool-policy       Without a server key: do not ask LumoAuth about tools.
+                         With one, the policy follows the switch on the registration
+  --outage-grace <seconds>
+                         With a server key: how long a state-changing tool call still
+                         passes while LumoAuth cannot be reached, counted from the last
+                         time LumoAuth confirmed the same token (LUMOAUTH_MCP_OUTAGE_GRACE,
+                         default 30; 0 refuses at once)
+  --no-stop-checks       With a server key: do not confirm tokens with LumoAuth. A stopped
+                         caller then keeps access until its token expires
+  --no-outcome-reports   With a server key: do not tell LumoAuth what became of a tool call
+                         (succeeded, failed or not run, and the run time). Arguments, results
+                         and error messages are never sent (LUMOAUTH_MCP_REPORT_OUTCOMES=0)
   --delegated-calls <who>
                          Who needs the grant when an agent acts for a person:
                          agent (default), both or subject
@@ -86,7 +122,36 @@ function parseDelegatedCalls(value?: string): DelegatedCallPolicy | undefined {
     return mode;
 }
 
-function makeAuth(values: LumoAuthValues, publicUrl?: string, delegatedCalls?: DelegatedCallPolicy): LumoMcpAuth {
+interface RuntimeValues {
+    'outage-grace'?: string;
+    'no-stop-checks'?: boolean;
+    'no-outcome-reports'?: boolean;
+}
+
+function parseOutageGrace(value?: string): number | undefined {
+    if (value === undefined) return undefined;
+    const seconds = Number(value);
+    if (value.trim() === '' || !Number.isFinite(seconds) || seconds < 0) {
+        throw new UsageError(`--outage-grace must be a number of seconds, 0 or more, got '${value}'`);
+    }
+    return seconds;
+}
+
+/** The server key comes from the environment only: a flag would show it in the process list. */
+function refuseKeyFlag(args: string[]): void {
+    if (args.some((arg) => arg === '--server-key' || arg.startsWith('--server-key='))) {
+        throw new UsageError(
+            'there is no --server-key flag, because a flag shows in the process list. Set LUMOAUTH_MCP_SERVER_KEY in the environment',
+        );
+    }
+}
+
+function makeAuth(
+    values: LumoAuthValues,
+    publicUrl?: string,
+    delegatedCalls?: DelegatedCallPolicy,
+    runtime: RuntimeValues = {},
+): LumoMcpAuth {
     return lumoAuth({
         orgId: values.org,
         serverId: values.server,
@@ -96,6 +161,14 @@ function makeAuth(values: LumoAuthValues, publicUrl?: string, delegatedCalls?: D
         requiredScopes: values.scope,
         requestUrl: publicUrl ? publicRequestUrl(publicUrl) : undefined,
         delegatedCalls,
+        outageGrace: parseOutageGrace(runtime['outage-grace']),
+        stopChecks: runtime['no-stop-checks'] ? false : undefined,
+        // Left out, the environment decides (LUMOAUTH_MCP_REPORT_OUTCOMES=0), and the default is on.
+        reportOutcomes: runtime['no-outcome-reports'] ? false : undefined,
+        clientInfo: { name: 'lumoauth', version: VERSION },
+        // The CLI writes its own summary, and keeps standard output for results.
+        startupSummary: false,
+        logger: (_level, message) => console.error(`lumoauth: ${message}`),
     });
 }
 
@@ -146,6 +219,23 @@ function parseJitSpecs(specs?: string[]): Record<string, AuthorizationDetail> | 
     return out;
 }
 
+const JIT_AMOUNT_FORM = '--jit-amount must be <tool>=<amountArg>,<currencyArg>, for example refund=amount,currency';
+
+/** `--jit-amount refund=amount,currency`: the names of the two arguments, by tool. */
+export function parseJitAmountSpecs(specs?: string[]): Record<string, AmountArguments> | undefined {
+    if (!specs || specs.length === 0) return undefined;
+    const out: Record<string, AmountArguments> = Object.create(null) as Record<string, AmountArguments>;
+    for (const raw of specs) {
+        const eq = raw.indexOf('=');
+        const tool = eq > 0 ? raw.slice(0, eq).trim() : '';
+        const names = eq > 0 ? raw.slice(eq + 1).split(',').map((name) => name.trim()) : [];
+        if (!tool || names.length !== 2 || !names[0] || !names[1]) throw new UsageError(`${JIT_AMOUNT_FORM}, got '${raw}'`);
+        if (tool in out) throw new UsageError(`--jit-amount names the tool '${tool}' twice`);
+        out[tool] = { amount: names[0], currency: names[1] };
+    }
+    return out;
+}
+
 function parseVaultSpecs(specs?: string[]): Record<string, string> | undefined {
     if (!specs || specs.length === 0) return undefined;
     const out: Record<string, string> = {};
@@ -162,7 +252,21 @@ function parseVaultSpecs(specs?: string[]): Record<string, string> | undefined {
     return out;
 }
 
+/**
+ * Send what still waits for LumoAuth (outcome reports, refusal counts),
+ * then exit. The process waits 3 seconds at most for that.
+ */
+function exitAfterClose(auth: LumoMcpAuth): void {
+    const exit = () => process.exit(0);
+    setTimeout(exit, 3000).unref();
+    void auth
+        .close()
+        .catch(() => undefined)
+        .then(() => setTimeout(exit, 200).unref());
+}
+
 async function secure(args: string[], command: string[], forceExtAuthz = false): Promise<void> {
+    refuseKeyFlag(args);
     const { values } = parseArgs({
         args,
         strict: true,
@@ -176,12 +280,16 @@ async function secure(args: string[], command: string[], forceExtAuthz = false):
             path: { type: 'string' },
             public: { type: 'string', multiple: true },
             jit: { type: 'string', multiple: true },
+            'jit-amount': { type: 'string', multiple: true },
             vault: { type: 'string', multiple: true },
             'tool-policy': { type: 'boolean' },
             'no-tool-policy': { type: 'boolean' },
             'delegated-calls': { type: 'string' },
             'no-identity-headers': { type: 'boolean' },
             'public-url': { type: 'string' },
+            'outage-grace': { type: 'string' },
+            'no-stop-checks': { type: 'boolean' },
+            'no-outcome-reports': { type: 'boolean' },
         },
     });
     const isExtAuthz = forceExtAuthz || Boolean(values['ext-authz']);
@@ -199,18 +307,34 @@ async function secure(args: string[], command: string[], forceExtAuthz = false):
     }
 
     const jit = parseJitSpecs(values.jit);
+    const jitAmount = parseJitAmountSpecs(values['jit-amount']);
     const vaultConnections = parseVaultSpecs(values.vault);
-    const auth = makeAuth(values, values['public-url'], parseDelegatedCalls(values['delegated-calls']));
+    const auth = makeAuth(values, values['public-url'], parseDelegatedCalls(values['delegated-calls']), values);
     const config = await auth.ready();
+    // `true`: the policy is always asked. `false`: with a server key the
+    // switch on the registration decides; without one the policy is off.
     let toolPolicy = auth.hasToolPolicy && !values['no-tool-policy'];
     if (values['tool-policy']) {
-        if (!auth.hasToolPolicy) {
+        if (!auth.hasToolPolicy && !auth.hasServerKey) {
             throw new UsageError(
-                "--tool-policy needs LUMOAUTH_MCP_CLIENT_ID and LUMOAUTH_MCP_CLIENT_SECRET: the MCP server's own " +
-                    'OAuth client, with the client_credentials grant and the mcp:authorize scope',
+                '--tool-policy needs the server key: set LUMOAUTH_MCP_SERVER_KEY (the MCP server\'s page in the LumoAuth ' +
+                    'portal, "Server key"). The older way still works: LUMOAUTH_MCP_CLIENT_ID and LUMOAUTH_MCP_CLIENT_SECRET, ' +
+                    "the MCP server's own OAuth client with the client_credentials grant and the mcp:authorize scope",
             );
         }
         toolPolicy = true;
+    }
+    if (!auth.hasServerKey && (values['no-stop-checks'] || values['outage-grace'] !== undefined)) {
+        log('lumoauth: --no-stop-checks and --outage-grace have no effect without a server key (LUMOAUTH_MCP_SERVER_KEY)');
+    }
+    if (!auth.hasServerKey && values['no-outcome-reports']) {
+        log('lumoauth: --no-outcome-reports has no effect without a server key: nothing is reported without one');
+    }
+    if (auth.hasServerKey && values['no-tool-policy'] && auth.runtime?.config?.toolPolicy.enabled) {
+        log(
+            'lumoauth: --no-tool-policy does not switch off the per-tool grants of the registration. ' +
+                'Switch them off on the MCP server in LumoAuth',
+        );
     }
     const resourcePath = new URL(config.resource).pathname.replace(/\/+$/, '');
     const path = values.path ?? (resourcePath || '/mcp');
@@ -225,6 +349,7 @@ async function secure(args: string[], command: string[], forceExtAuthz = false):
             identityHeaders: !values['no-identity-headers'],
             publicPaths: values.public ?? ['/healthz', '/readyz'],
             jit,
+            jitAmount,
             vaultConnections,
             log,
         });
@@ -237,11 +362,16 @@ async function secure(args: string[], command: string[], forceExtAuthz = false):
         log(`lumoauth: Envoy ext_authz server listening on http://${listening}`);
         log(`  resource       ${config.resource}${config.requireDpop ? '  (DPoP required)' : ''}`);
         log(`  issuer         ${config.issuer}`);
-        log(`  tool policy    ${toolPolicy ? `on (server ${config.serverId})` : 'off'}`);
+        if (auth.hasServerKey) {
+            log('  tool pinning   by tool name only: this service sees no tool lists. To check tool definitions, use lumoauth secure');
+        } else {
+            log(`  tool policy    ${toolPolicy ? `on (server ${config.serverId})` : 'off'}`);
+        }
+        log(auth.summary(toolPolicy));
         const stopExt = () => {
             log('lumoauth: stopping ext-authz');
             extServer.close();
-            setTimeout(() => process.exit(0), 200).unref();
+            exitAfterClose(auth);
         };
         process.once('SIGINT', stopExt);
         process.once('SIGTERM', stopExt);
@@ -258,13 +388,7 @@ async function secure(args: string[], command: string[], forceExtAuthz = false):
         await waitForUpstream(values.upstream, child);
     }
 
-    const bridge = values.stdio
-        ? new StdioBridge({
-              command,
-              filterTools: toolPolicy ? (caller, names) => allowedToolNames(auth, caller, names) : undefined,
-              log,
-          })
-        : undefined;
+    const bridge = values.stdio ? new StdioBridge({ command, auth, toolPolicy, log }) : undefined;
     const server = createSecureProxy({
         auth,
         upstream: values.upstream,
@@ -274,6 +398,7 @@ async function secure(args: string[], command: string[], forceExtAuthz = false):
         identityHeaders: !values['no-identity-headers'],
         publicPaths: values.public ?? [],
         jit,
+        jitAmount,
         vaultConnections,
         log,
     });
@@ -289,10 +414,23 @@ async function secure(args: string[], command: string[], forceExtAuthz = false):
     log(`  resource       ${config.resource}${config.requireDpop ? '  (DPoP required)' : ''}`);
     log(`  issuer         ${config.issuer}`);
     log(`  discovery      ${config.resourceMetadataUrl}`);
-    log(`  tool policy    ${toolPolicy ? `on (server ${config.serverId})` : 'off'}`);
+    if (!auth.hasServerKey) log(`  tool policy    ${toolPolicy ? `on (server ${config.serverId})` : 'off'}`);
     if (config.resource.startsWith('https://')) {
         log('  Clients must reach this proxy at the Resource URI, through your TLS proxy or tunnel.');
     }
+    if (auth.runtime && values.upstream) {
+        // Read the tool list now, so that the inventory and the summary do
+        // not wait for the first client. The proxy asks as a client of its
+        // own, without a token and without identity headers.
+        try {
+            const tools = await readUpstreamToolsAsClient(values.upstream, { name: 'lumoauth', version: VERSION });
+            auth.inventory.observe(tools, { complete: true });
+            await Promise.race([auth.runtime.settled(), new Promise((resolve) => setTimeout(resolve, 3000).unref())]);
+        } catch (error) {
+            log(`lumoauth: the tool list is not read yet (${(error as Error).message}). It is read when the first client lists the tools`);
+        }
+    }
+    log(auth.summary(toolPolicy));
 
     const stop = () => {
         log('lumoauth: stopping');
@@ -300,7 +438,7 @@ async function secure(args: string[], command: string[], forceExtAuthz = false):
         void bridge?.close();
         child?.removeAllListeners('exit');
         child?.kill('SIGTERM');
-        setTimeout(() => process.exit(0), 200).unref();
+        exitAfterClose(auth);
     };
     process.once('SIGINT', stop);
     process.once('SIGTERM', stop);
@@ -335,7 +473,55 @@ async function dynamicRegistration(endpoint: unknown): Promise<string> {
     return `unknown (HTTP ${status} from ${endpoint})`;
 }
 
+/** What LumoAuth says to the server key: the runtime settings of the MCP server. */
+function checkServerKey(auth: LumoMcpAuth, out: (line?: string) => void): void {
+    const runtime = auth.runtime;
+    if (!runtime) return;
+    out('Server key:');
+    const config = runtime.config;
+    if (!config) {
+        const why =
+            runtime.configFailure === 'key_refused' && runtime.configFailureDescription
+                ? // The key is not the problem: LumoAuth's sentence is shown as it is.
+                  `NO: LumoAuth does not accept the assertion of the key (key id ${runtime.kid}): ${runtime.configFailureDescription}`
+                : runtime.configFailure === 'key_refused'
+                  ? `NO: LumoAuth does not accept the key (key id ${runtime.kid}). Copy the current key from the MCP server's page in the LumoAuth portal ("Server key")`
+                  : runtime.configFailure === 'not_found'
+                  ? 'NO: LumoAuth has no such MCP server. Check LUMOAUTH_MCP_SERVER_ID and LUMOAUTH_ORG_ID'
+                  : 'unknown: LumoAuth could not be reached';
+        out(`  key accepted          ${why}`);
+        process.exitCode = 1;
+        out();
+        return;
+    }
+    const ttl = runtime.ttl;
+    const tools = [...config.tools.values()];
+    const approved = tools.filter((tool) => tool.approvedHash !== null).length;
+    const open = tools.length - approved;
+    const enforce = config.toolPinning.mode === 'enforce';
+    out('  key accepted          yes');
+    out(`  server status         ${config.status}${config.status === 'active' ? '' : ': every request is refused until the server is active'}`);
+    out(
+        `  stop checks           on: LumoAuth confirms a token every ${ttl.strict} s for a state-changing tool call, ` +
+            `every ${ttl.relaxed} s for other requests`,
+    );
+    out(
+        `  tool pinning          ${config.toolPinning.mode}` +
+            (config.toolPinning.baselineAt === null
+                ? ' (no baseline yet: the first tool list that the server reports becomes the baseline)'
+                : enforce
+                  ? ': a new or changed tool is withheld until it is approved'
+                  : ': a new or changed tool is reported, and stays available'),
+    );
+    out(`  tools                 ${approved} approved, ${open} ${enforce ? 'withheld' : 'not approved'}`);
+    out(`  per-tool grants       ${config.toolPolicy.enabled ? 'on' : 'off'}`);
+    if (config.reviewUrl) out(`  review                ${config.reviewUrl}`);
+    if (config.status !== 'active') process.exitCode = 1;
+    out();
+}
+
 async function check(args: string[]): Promise<void> {
+    refuseKeyFlag(args);
     const { values } = parseArgs({ args, strict: true, options: LUMOAUTH_OPTIONS });
     const auth = makeAuth(values);
     const config = await auth.ready();
@@ -346,8 +532,18 @@ async function check(args: string[]): Promise<void> {
     out(`  resource       ${config.resource}`);
     out(`  scopes         ${config.scopesSupported.join(' ') || '(none advertised)'}`);
     out(`  DPoP           ${config.requireDpop ? 'required' : 'accepted, not required'}`);
-    out(`  tool policy    ${auth.hasToolPolicy ? `configured (client ${auth.clientId})` : 'not configured'}`);
+    if (auth.runtime) {
+        out(`  server key     configured (key id ${auth.runtime.kid})`);
+    } else if (auth.serverKeyRequired) {
+        out('  server key     NOT CONFIGURED, and the registration needs one');
+        out(`                 ${KEY_REQUIRED_MESSAGE}`);
+        process.exitCode = 1;
+    } else {
+        out('  server key     not configured: no stop checks and no tool pinning (set LUMOAUTH_MCP_SERVER_KEY)');
+    }
+    out(`  tool policy    ${auth.hasToolPolicy ? `configured (client ${auth.clientId})` : auth.runtime ? 'asked with the server key' : 'not configured'}`);
     out();
+    checkServerKey(auth, out);
     out(`Discovery document, served at ${config.resourceMetadataUrl}:`);
     out(JSON.stringify(await auth.protectedResourceMetadata(), null, 2));
     out();
@@ -369,7 +565,8 @@ async function check(args: string[]): Promise<void> {
         out(`Authorization server: cannot read ${discoveryUrl}: ${(error as Error).message}`);
         process.exitCode = 1;
     }
-    if (auth.hasToolPolicy) {
+    await auth.close();
+    if (auth.hasToolPolicy && !auth.hasServerKey) {
         try {
             auth.toolPolicy();
             out('  per-tool policy       client configured; decisions are asked on first use');

@@ -1,5 +1,6 @@
 // End to end with the real MCP TypeScript SDKs: v1 (Express + Streamable
 // HTTP transport) and v2 (createMcpHandler fetch handler).
+import './network-guard.mjs';
 import assert from 'node:assert/strict';
 import { after, before, describe, test } from 'node:test';
 import express from 'express';
@@ -8,7 +9,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { McpServer as McpServerV2, createMcpHandler } from '@modelcontextprotocol/server';
 import { DpopProofSigner } from '@lumoauth/agent';
 import * as z from 'zod';
-import { getCaller, lumoAuth, parseTraceparent } from '../dist/index.mjs';
+import { callDigest, getCaller, lumoAuth, parseTraceparent } from '../dist/index.mjs';
 import {
     AGENT,
     ISSUER,
@@ -205,6 +206,12 @@ describe('MCP SDK v1 (Express)', () => {
             }),
         );
         assert.equal(textOf(allowed), 'wired 5000');
+        // The approval was redeemed before the tool ran: with the JIT token
+        // as the bearer, for the digest of this call.
+        assert.deepEqual(
+            fake.calls.redeem.map(({ token, body }) => ({ token, body })),
+            [{ token: jitToken, body: { call_sha256: callDigest('wireTransfer', { amount: 5000 }) } }],
+        );
 
         // 3. The same approval sent by another caller is refused, and the error says why.
         const other = await rpcBody(
@@ -244,9 +251,11 @@ describe('MCP SDK v1 (Express)', () => {
         const authCall = fake.calls.authorize.find(
             (c) => c.tool === 'githubIssue' && c.subject.type === 'agent' && c.subject.id === 'agent_agt_42',
         );
-        assert.equal(authCall.traceparent, tp);
+        // The trace id of the client, with a span id of this server, and the same flags.
+        assert.match(authCall.traceparent, /^00-4bf92f3577b34da6a3ce929d0e0e4736-[0-9a-f]{16}-01$/);
+        assert.notEqual(authCall.traceparent, tp);
         assert.equal(fake.calls.vault.length, 1);
-        assert.equal(fake.calls.vault[0].traceparent, tp);
+        assert.equal(fake.calls.vault[0].traceparent, authCall.traceparent, 'one trace context for every call of the request');
         assert.deepEqual(fake.calls.vault[0].body, { user_id: 'user-delegator-7' });
     });
 });

@@ -1,6 +1,6 @@
 {
     "name": "lumoauth",
-    "version": "2.0.1",
+    "version": "2.1.0",
     "description": "`npx lumoauth secure`: put LumoAuth sign-in and per-tool authorization in front of an existing MCP server, without changing its code.",
     "license": "MIT",
     "repository": {
@@ -24,7 +24,7 @@
         "build": "tsup",
         "typecheck": "tsc --noEmit",
         "prepublishOnly": "npm run build",
-        "test": "npm run build && node --test tests/*.test.mjs"
+        "test": "npm run build && node --import ../mcp/tests/network-guard.mjs --test tests/*.test.mjs"
     },
     "keywords": [
         "lumoauth",
@@ -35,7 +35,7 @@
         "gateway"
     ],
     "dependencies": {
-        "@lumoauth/mcp": "^2.0.1",
+        "@lumoauth/mcp": "^2.1.0",
         "@modelcontextprotocol/sdk": "^1.32.2"
     },
     "devDependencies": {

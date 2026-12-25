@@ -2,6 +2,7 @@
 // discovery document always names a registration endpoint, so the check asks
 // the endpoint with an empty request (no credential, no redirect URI), which
 // LumoAuth answers before anything is created.
+import '../../mcp/tests/network-guard.mjs';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createServer } from 'node:http';

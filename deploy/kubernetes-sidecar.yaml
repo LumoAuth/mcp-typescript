@@ -1,23 +1,28 @@
 # Kubernetes Deployment that secures an internal MCP server with LumoAuth.
 # The MCP server listens on 127.0.0.1:8000 (loopback only); the lumoauth
 # sidecar listens on 0.0.0.0:8080, serves RFC 9728 discovery, verifies Bearer
-# and DPoP tokens, applies LumoAuth's per-tool policy, and sends the verified
-# X-LumoAuth-* headers to the upstream container.
+# and DPoP tokens, and sends the verified X-LumoAuth-* headers to the upstream
+# container. With the server key it also confirms each token with LumoAuth
+# (stop checks), pins the tools and applies LumoAuth's per-tool grants.
 #
 # Before you apply it:
 #   1. Build the sidecar image from the Dockerfile at the root of this
 #      repository and push it to a registry your cluster can pull from. There
 #      is no published image:
-#        docker build -t registry.example.com/lumoauth-mcp:1.4.0 .
-#        docker push registry.example.com/lumoauth-mcp:1.4.0
+#        docker build -t registry.example.com/lumoauth-mcp:2.1.0 .
+#        docker push registry.example.com/lumoauth-mcp:2.1.0
 #      Then set `image:` of the lumoauth container below.
 #   2. Replace the upstream image with your MCP server.
 #   3. Register the MCP server in LumoAuth with the public HTTPS address that
 #      clients use (the Service behind your Ingress or gateway) as its Resource
-#      URI, and create the Secret `lumoauth-mcp-credentials`:
+#      URI. Create its server key on the "Server key" page of the server,
+#      and create the Secret `lumoauth-mcp-credentials`:
 #        kubectl create secret generic lumoauth-mcp-credentials \
 #          --from-literal=org_id=acme --from-literal=server_id=mcp_... \
-#          --from-literal=client_id=... --from-literal=client_secret=...
+#          --from-literal=server_key=lmsk_...
+#      The sidecar reads the key from the environment only. A set-up with the
+#      earlier client credentials (LUMOAUTH_MCP_CLIENT_ID and
+#      LUMOAUTH_MCP_CLIENT_SECRET, with the flag --tool-policy) still works.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -38,13 +43,12 @@ spec:
       containers:
         - name: lumoauth-proxy
           # Built from this repository's Dockerfile (see step 1 above).
-          image: registry.example.com/lumoauth-mcp:1.4.0
+          image: registry.example.com/lumoauth-mcp:2.1.0
           args:
             - secure
             - --upstream=http://127.0.0.1:8000/mcp
             - --port=8080
             - --public=/healthz
-            - --tool-policy
           ports:
             - name: http-mcp
               containerPort: 8080
@@ -59,16 +63,11 @@ spec:
                 secretKeyRef:
                   name: lumoauth-mcp-credentials
                   key: server_id
-            - name: LUMOAUTH_MCP_CLIENT_ID
+            - name: LUMOAUTH_MCP_SERVER_KEY
               valueFrom:
                 secretKeyRef:
                   name: lumoauth-mcp-credentials
-                  key: client_id
-            - name: LUMOAUTH_MCP_CLIENT_SECRET
-              valueFrom:
-                secretKeyRef:
-                  name: lumoauth-mcp-credentials
-                  key: client_secret
+                  key: server_key
           # /healthz is forwarded to the upstream without a token (--public),
           # so the probes also check the MCP server behind the sidecar.
           readinessProbe:

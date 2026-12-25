@@ -1,5 +1,6 @@
 // `lumoauth secure` end to end: a real MCP server without authentication
 // behind the proxy, and a stdio server behind the bridge.
+import '../../mcp/tests/network-guard.mjs';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
@@ -364,25 +365,39 @@ describe('JIT, Vault header injection, traceparent & Envoy ext_authz mode', () =
         assert.equal(deniedBody.result.isError, true);
         assert.equal(deniedBody.result._meta.error, 'insufficient_authorization_details');
 
-        // 2. Allowed with JIT details: injects X-LumoAuth-Vault-Github-Token, X-LumoAuth-Trace-Id, X-LumoAuth-Is-Jit
-        const jitToken = makeToken({
-            sub: 'alice',
+        // 2. Entries in the access token itself are a standing consent, not an approval: denied in the same way.
+        const withDetails = makeToken({
+            sub: 'agent_agt_42',
+            is_agent: true,
+            client_id: 'agt_42',
             jit: true,
             authorization_details: [{ type: 'identity_inspection', actions: ['read'] }],
         });
+        const standing = await fetch(`${proxyBase}/mcp`, {
+            method: 'POST',
+            headers: { ...HEADERS, 'mcp-protocol-version': '2025-11-25', authorization: `Bearer ${withDetails}` },
+            body: JSON.stringify(callTool('whoami')),
+        });
+        assert.ok(standing.headers.get('insufficient-authorization-details'));
+        assert.equal((await rpcBody(standing)).result._meta.error, 'insufficient_authorization_details');
+
+        // 3. Allowed with the JIT token of an approval: injects X-LumoAuth-Vault-Github-Token, X-LumoAuth-Trace-Id, X-LumoAuth-Is-Jit
+        const jitToken = makeJitToken({ permissions: { authorization_details: [{ type: 'identity_inspection', actions: ['read'] }] } });
         const okRes = await fetch(`${proxyBase}/mcp`, {
             method: 'POST',
             headers: {
                 ...HEADERS,
                 'mcp-protocol-version': '2025-11-25',
-                authorization: `Bearer ${jitToken}`,
+                authorization: `Bearer ${withDetails}`,
+                'x-lumoauth-jit-token': jitToken,
                 traceparent: tp,
             },
             body: JSON.stringify(callTool('whoami')),
         });
         assert.equal(okRes.status, 200);
+        assert.equal((await rpcBody(okRes)).result.isError, undefined);
         const lastUpstream = upstream.seen.at(-1).headers;
-        assert.equal(lastUpstream['x-lumoauth-subject'], 'alice');
+        assert.equal(lastUpstream['x-lumoauth-subject'], 'agent_agt_42');
         assert.equal(lastUpstream['x-lumoauth-trace-id'], '4bf92f3577b34da6a3ce929d0e0e4736');
         assert.equal(lastUpstream['x-lumoauth-is-jit'], 'true');
         assert.match(lastUpstream['x-lumoauth-vault-github-token'], /^vault_tok_conn_gh_prod_/);
@@ -457,27 +472,51 @@ describe('JIT, Vault header injection, traceparent & Envoy ext_authz mode', () =
 
         // 6. Allowed -> 200 OK with X-LumoAuth-* and Vault headers for Envoy upstream injection
         const tp = '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01';
-        const jitToken = makeToken({
-            sub: 'alice',
-            jit: true,
+        const agentToken = makeToken({
+            sub: 'agent_agt_42',
+            is_agent: true,
+            client_id: 'agt_42',
+            // A standing consent in the access token: it is no approval.
             authorization_details: [{ type: 'identity_inspection', actions: ['read'] }],
         });
+        const standing = await fetch(`${extBase}/mcp`, {
+            method: 'POST',
+            headers: { ...HEADERS, authorization: `Bearer ${agentToken}` },
+            body: JSON.stringify(callTool('whoami')),
+        });
+        assert.equal(standing.status, 403);
+        assert.ok(standing.headers.get('insufficient-authorization-details'));
+        const jitToken = makeJitToken({ permissions: { authorization_details: [{ type: 'identity_inspection', actions: ['read'] }] } });
         const allowed = await fetch(`${extBase}/mcp`, {
             method: 'POST',
             headers: {
                 ...HEADERS,
-                authorization: `Bearer ${jitToken}`,
+                authorization: `Bearer ${agentToken}`,
+                'x-lumoauth-jit-token': jitToken,
                 traceparent: tp,
                 'x-envoy-original-path': '/mcp',
             },
             body: JSON.stringify(callTool('whoami')),
         });
         assert.equal(allowed.status, 200);
-        assert.equal(allowed.headers.get('x-lumoauth-subject'), 'alice');
+        assert.equal(allowed.headers.get('x-lumoauth-subject'), 'agent_agt_42');
         assert.equal(allowed.headers.get('x-lumoauth-trace-id'), '4bf92f3577b34da6a3ce929d0e0e4736');
         assert.equal(allowed.headers.get('x-lumoauth-is-jit'), 'true');
         assert.match(allowed.headers.get('x-lumoauth-vault-github-token'), /^vault_tok_conn_gh_prod_/);
-        assert.equal(allowed.headers.get('traceparent'), tp);
+        // Envoy replaces a header that the answer sets: the client's own
+        // traceparent is passed on as it is, so the answer sets none.
+        assert.equal(allowed.headers.get('traceparent'), null);
+
+        // 7. A client without a trace: the upstream receives the trace that the check service started.
+        const untraced = await fetch(`${extBase}/mcp`, {
+            method: 'POST',
+            headers: { ...HEADERS, authorization: `Bearer ${agentToken}`, 'x-lumoauth-jit-token': jitToken },
+            body: JSON.stringify(callTool('whoami')),
+        });
+        assert.equal(untraced.status, 200);
+        const started = /^00-([0-9a-f]{32})-[0-9a-f]{16}-01$/.exec(untraced.headers.get('traceparent'));
+        assert.ok(started);
+        assert.equal(untraced.headers.get('x-lumoauth-trace-id'), started[1]);
     });
 });
 
@@ -554,8 +593,12 @@ describe('Envoy ext_authz mode: client X-LumoAuth-* headers never reach the upst
             'x-lumoauth-scopes',
             'x-lumoauth-subject',
             'x-lumoauth-subject-type',
+            // The trace that the check service started for this request, never the client's value.
+            'x-lumoauth-trace-id',
             'x-lumoauth-vault-github-token',
         ]);
+        assert.notEqual(seen['x-lumoauth-trace-id'], forged['x-lumoauth-trace-id']);
+        assert.match(seen['x-lumoauth-trace-id'], /^[0-9a-f]{32}$/);
         assert.equal(seen['x-lumoauth-subject'], 'alice');
         assert.equal(seen['x-lumoauth-scopes'], 'mcp:read');
         assert.match(seen['x-lumoauth-vault-github-token'], /^vault_tok_conn_gh_prod_/);

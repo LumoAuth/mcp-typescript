@@ -1,0 +1,196 @@
+{
+  "$schema": "https://lumoauth.dev/schemas/sdk-contract/vectors-1.json",
+  "description": "The digest of one exact call (call_sha256), exactly as the server computes it (server/src/Service/ActionLimit/CallDigest.php). call_sha256 = lower-case hex of SHA-256 over the UTF-8 bytes of the RFC 8785 (JSON Canonicalization Scheme) form of the object {\"arguments\": A, \"name\": N}. N is the name of the tool or action, a string, exactly as the enforcement point receives it (no trimming, no case folding). A is the arguments of the call, a JSON object; a call without arguments (absent or null) uses the empty object {}. RFC 8785 in short: no whitespace; object members sorted by their names compared as UTF-16 code units; strings escaped as ECMAScript JSON.stringify does (only the quote, the backslash and control characters below U+0020 are escaped, \\b \\t \\n \\f \\r in the short form and the rest as \\u00xx in lower-case hex; every other character is written as itself in UTF-8); numbers written as ECMAScript Number.prototype.toString does for the IEEE 754 double (1.0 is 1, -0 is 0, 1e21 is 1e+21, 1e-7 is 1e-7); arrays keep their order. Numbers are doubles: send an integer outside the range -(2^53-1) to 2^53-1, and every amount of money, as a string. NaN and Infinity cannot be digested. Each case gives the name, the arguments as JSON text (arguments_json; null means the call has no arguments), the canonical text and the digest. Parse arguments_json with your JSON parser, compute the digest of (name, parsed arguments) and compare it with call_sha256; compare your canonical text with canonical to find a difference. The expected values were generated with an independent RFC 8785 implementation and are checked against the server class by server/tests/Unit/Service/ActionLimit/CallDigestVectorsTest.php. A copy of this file is in server/tests/Fixtures/call-digest.json; change the rule and both files together.",
+  "algorithm": "sha256(jcs({\"arguments\": A, \"name\": N}))",
+  "cases": [
+    {
+      "description": "no arguments",
+      "name": "ping",
+      "arguments_json": "{}",
+      "canonical": "{\"arguments\":{},\"name\":\"ping\"}",
+      "call_sha256": "b20cbb61f71faa18945343b661ab71c5d581cc7f883c80083cc9148df08e9bfd"
+    },
+    {
+      "description": "absent arguments are an empty object",
+      "name": "ping",
+      "arguments_json": null,
+      "canonical": "{\"arguments\":{},\"name\":\"ping\"}",
+      "call_sha256": "b20cbb61f71faa18945343b661ab71c5d581cc7f883c80083cc9148df08e9bfd"
+    },
+    {
+      "description": "one string",
+      "name": "create_refund",
+      "arguments_json": "{\"order_id\":\"order_8841\"}",
+      "canonical": "{\"arguments\":{\"order_id\":\"order_8841\"},\"name\":\"create_refund\"}",
+      "call_sha256": "dfca3c0df37704b7d0c07c7c0e3b39c9cd65ffff7128ac12014f90b1e7c03a54"
+    },
+    {
+      "description": "key order does not matter",
+      "name": "create_refund",
+      "arguments_json": "{\"order_id\":\"order_8841\",\"amount\":\"50.00\",\"currency\":\"USD\"}",
+      "canonical": "{\"arguments\":{\"amount\":\"50.00\",\"currency\":\"USD\",\"order_id\":\"order_8841\"},\"name\":\"create_refund\"}",
+      "call_sha256": "cdb69efee075576200f287e74c491964f528c8adb20ba9aaaad28df9db5d4652"
+    },
+    {
+      "description": "the same call, keys in another order",
+      "name": "create_refund",
+      "arguments_json": "{\"currency\":\"USD\",\"amount\":\"50.00\",\"order_id\":\"order_8841\"}",
+      "canonical": "{\"arguments\":{\"amount\":\"50.00\",\"currency\":\"USD\",\"order_id\":\"order_8841\"},\"name\":\"create_refund\"}",
+      "call_sha256": "cdb69efee075576200f287e74c491964f528c8adb20ba9aaaad28df9db5d4652"
+    },
+    {
+      "description": "whitespace does not matter",
+      "name": "create_refund",
+      "arguments_json": "{ \"currency\" : \"USD\",\n  \"amount\" : \"50.00\",\n  \"order_id\" : \"order_8841\" }",
+      "canonical": "{\"arguments\":{\"amount\":\"50.00\",\"currency\":\"USD\",\"order_id\":\"order_8841\"},\"name\":\"create_refund\"}",
+      "call_sha256": "cdb69efee075576200f287e74c491964f528c8adb20ba9aaaad28df9db5d4652"
+    },
+    {
+      "description": "a changed amount is another call",
+      "name": "create_refund",
+      "arguments_json": "{\"order_id\":\"order_8841\",\"amount\":\"5000.00\",\"currency\":\"USD\"}",
+      "canonical": "{\"arguments\":{\"amount\":\"5000.00\",\"currency\":\"USD\",\"order_id\":\"order_8841\"},\"name\":\"create_refund\"}",
+      "call_sha256": "3a1f6bd56370f8a85e92349bec98e3ae2014d5fee9307f28ac2872bf391dbcfb"
+    },
+    {
+      "description": "a changed name is another call",
+      "name": "create_refunds",
+      "arguments_json": "{\"order_id\":\"order_8841\",\"amount\":\"50.00\",\"currency\":\"USD\"}",
+      "canonical": "{\"arguments\":{\"amount\":\"50.00\",\"currency\":\"USD\",\"order_id\":\"order_8841\"},\"name\":\"create_refunds\"}",
+      "call_sha256": "eea9429c1459308852c8f7ee5062e2d0ef4cd6dccef6515be9f4c92de17c4990"
+    },
+    {
+      "description": "capability-form name",
+      "name": "refunds:create",
+      "arguments_json": "{\"order_id\":\"order_8841\"}",
+      "canonical": "{\"arguments\":{\"order_id\":\"order_8841\"},\"name\":\"refunds:create\"}",
+      "call_sha256": "b3d2c14a1de95b938cc5b1a001728eef54609b8699c4a8e0e9281ec26d46de07"
+    },
+    {
+      "description": "integers",
+      "name": "set_quantity",
+      "arguments_json": "{\"sku\":\"A-1\",\"quantity\":3}",
+      "canonical": "{\"arguments\":{\"quantity\":3,\"sku\":\"A-1\"},\"name\":\"set_quantity\"}",
+      "call_sha256": "49ff16430a48e20e47789d5a28c669ec41d35882b2ef5e1db7d2901e7a520d0f"
+    },
+    {
+      "description": "1.0 is 1",
+      "name": "set_quantity",
+      "arguments_json": "{\"sku\":\"A-1\",\"quantity\":3.0}",
+      "canonical": "{\"arguments\":{\"quantity\":3,\"sku\":\"A-1\"},\"name\":\"set_quantity\"}",
+      "call_sha256": "49ff16430a48e20e47789d5a28c669ec41d35882b2ef5e1db7d2901e7a520d0f"
+    },
+    {
+      "description": "negative zero is 0",
+      "name": "offset",
+      "arguments_json": "{\"by\":-0}",
+      "canonical": "{\"arguments\":{\"by\":0},\"name\":\"offset\"}",
+      "call_sha256": "40ad7b16b24c26baf82a7528d0c4b588ef58806d5f5369ac7d3da559ac6fdedb"
+    },
+    {
+      "description": "fractions",
+      "name": "scale",
+      "arguments_json": "{\"factor\":0.1,\"other\":1.5,\"third\":100.25}",
+      "canonical": "{\"arguments\":{\"factor\":0.1,\"other\":1.5,\"third\":100.25},\"name\":\"scale\"}",
+      "call_sha256": "207e5914f7e2778e87ffe75a3fff0c212dc0249fabe3909327e60e844325e659"
+    },
+    {
+      "description": "exponent forms",
+      "name": "scale",
+      "arguments_json": "{\"big\":1e21,\"small\":1e-7,\"plain\":1e3,\"frac\":123456789.123}",
+      "canonical": "{\"arguments\":{\"big\":1e+21,\"frac\":123456789.123,\"plain\":1000,\"small\":1e-7},\"name\":\"scale\"}",
+      "call_sha256": "c169c18d599c2ea8f6fd8ee1c709532a293b9c4545322ea09e7d5ef65e9b5cc5"
+    },
+    {
+      "description": "largest safe integer",
+      "name": "count",
+      "arguments_json": "{\"n\":9007199254740991}",
+      "canonical": "{\"arguments\":{\"n\":9007199254740991},\"name\":\"count\"}",
+      "call_sha256": "f6535af7c3a543fbf822c68392733ab4e8ddc17994b7a225e631b0e69fb4df7c"
+    },
+    {
+      "description": "booleans and null",
+      "name": "toggle",
+      "arguments_json": "{\"on\":true,\"off\":false,\"nothing\":null}",
+      "canonical": "{\"arguments\":{\"nothing\":null,\"off\":false,\"on\":true},\"name\":\"toggle\"}",
+      "call_sha256": "8720d2ae7503bfd4f9895aaad04a2f2fc27f84e49d085c96d298495fd4d99c9e"
+    },
+    {
+      "description": "nested objects and arrays",
+      "name": "send_email",
+      "arguments_json": "{\"to\":[\"a@example.com\",\"b@example.com\"],\"options\":{\"track\":false,\"headers\":{\"X-B\":\"2\",\"X-A\":\"1\"}},\"body\":\"Hello\"}",
+      "canonical": "{\"arguments\":{\"body\":\"Hello\",\"options\":{\"headers\":{\"X-A\":\"1\",\"X-B\":\"2\"},\"track\":false},\"to\":[\"a@example.com\",\"b@example.com\"]},\"name\":\"send_email\"}",
+      "call_sha256": "7b6eb298c0cbead58291a8b75e880c98de9ba19c21858b9f326ecf434d0e8eeb"
+    },
+    {
+      "description": "array order matters",
+      "name": "send_email",
+      "arguments_json": "{\"to\":[\"b@example.com\",\"a@example.com\"],\"options\":{\"track\":false,\"headers\":{\"X-B\":\"2\",\"X-A\":\"1\"}},\"body\":\"Hello\"}",
+      "canonical": "{\"arguments\":{\"body\":\"Hello\",\"options\":{\"headers\":{\"X-A\":\"1\",\"X-B\":\"2\"},\"track\":false},\"to\":[\"b@example.com\",\"a@example.com\"]},\"name\":\"send_email\"}",
+      "call_sha256": "7c918f88229ec882dadf5887a72255a8e96ae562015d81dd5bef3a743f5e2f64"
+    },
+    {
+      "description": "empty array and empty object",
+      "name": "noop",
+      "arguments_json": "{\"list\":[],\"map\":{}}",
+      "canonical": "{\"arguments\":{\"list\":[],\"map\":{}},\"name\":\"noop\"}",
+      "call_sha256": "8f0a44798e481c1ec6e2e6469bcd560e3ed98fa46db461723ad200981d8d36ef"
+    },
+    {
+      "description": "string escapes",
+      "name": "write_note",
+      "arguments_json": "{\"text\":\"line1\\nline2\\ttab \\\"quoted\\\" back\\\\slash \\u0001 \\u007f / \\u003c\"}",
+      "canonical": "{\"arguments\":{\"text\":\"line1\\nline2\\ttab \\\"quoted\\\" back\\\\slash \\u0001  / <\"},\"name\":\"write_note\"}",
+      "call_sha256": "e9116a158f364a0d5bdc698f6f9a73ce5c9eeba3b9a25a7e4108ac719808b792"
+    },
+    {
+      "description": "non-ASCII is not escaped",
+      "name": "write_note",
+      "arguments_json": "{\"text\":\"Zürich café 東京 €\"}",
+      "canonical": "{\"arguments\":{\"text\":\"Zürich café 東京 €\"},\"name\":\"write_note\"}",
+      "call_sha256": "27e0a589d6d809848645ae60ed3cb632987f07faa6f2ebee8b8032f8e05db602"
+    },
+    {
+      "description": "astral characters",
+      "name": "write_note",
+      "arguments_json": "{\"text\":\"ok \\ud83d\\ude00\"}",
+      "canonical": "{\"arguments\":{\"text\":\"ok 😀\"},\"name\":\"write_note\"}",
+      "call_sha256": "330b332ff35046182312f5e6bc73420d1d8c3879d8cc0afd16976ca8c34dc302"
+    },
+    {
+      "description": "keys sort by UTF-16 code units",
+      "name": "sort_check",
+      "arguments_json": "{\"\\u20ac\":\"euro\",\"\\r\":\"cr\",\"\\ud83d\\ude00\":\"emoji\",\"\\ufb33\":\"dalet\",\"1\":\"one\",\"\\u0080\":\"control\",\"\\u00f6\":\"o-umlaut\"}",
+      "canonical": "{\"arguments\":{\"\\r\":\"cr\",\"1\":\"one\",\"\":\"control\",\"ö\":\"o-umlaut\",\"€\":\"euro\",\"😀\":\"emoji\",\"דּ\":\"dalet\"},\"name\":\"sort_check\"}",
+      "call_sha256": "c827e3af58b13b8687a41a858a8a97ecc9ae56f89563b7b2f0834473c2a77cdc"
+    },
+    {
+      "description": "keys that differ in case",
+      "name": "sort_check",
+      "arguments_json": "{\"b\":1,\"B\":2,\"a\":3,\"A\":4}",
+      "canonical": "{\"arguments\":{\"A\":4,\"B\":2,\"a\":3,\"b\":1},\"name\":\"sort_check\"}",
+      "call_sha256": "bca989006593d6ef7b98a93471eaaeb913c362ba650d1c44047cfa43eaf39783"
+    },
+    {
+      "description": "numeric-looking keys stay strings",
+      "name": "sort_check",
+      "arguments_json": "{\"10\":\"ten\",\"9\":\"nine\",\"1\":\"one\"}",
+      "canonical": "{\"arguments\":{\"1\":\"one\",\"10\":\"ten\",\"9\":\"nine\"},\"name\":\"sort_check\"}",
+      "call_sha256": "fd054737aee95574d8fff65011347173a69eee0fa3e03db865a4432b81e99930"
+    },
+    {
+      "description": "empty key",
+      "name": "sort_check",
+      "arguments_json": "{\"\":\"empty\",\"a\":\"a\"}",
+      "canonical": "{\"arguments\":{\"\":\"empty\",\"a\":\"a\"},\"name\":\"sort_check\"}",
+      "call_sha256": "bcc14c64b219ef2cb88bbf296e970004f06b7c0028c132d4dda9ded9474f9a53"
+    },
+    {
+      "description": "unicode name",
+      "name": "überweisung:erstellen",
+      "arguments_json": "{\"betrag\":\"10.00\"}",
+      "canonical": "{\"arguments\":{\"betrag\":\"10.00\"},\"name\":\"überweisung:erstellen\"}",
+      "call_sha256": "b047e827b745ccb51a1528be518f58787072a467ffbdfed3df1df509cac6ebaf"
+    }
+  ]
+}

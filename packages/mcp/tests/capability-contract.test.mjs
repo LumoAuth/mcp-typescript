@@ -4,12 +4,13 @@
 // server's own matcher by the contract repo. The test is skipped when no
 // contract checkout is found: set LUMO_SDK_CONTRACT or keep sdk-contract next
 // to this repository.
+import './network-guard.mjs';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { capabilityCovered, normalizeCapability } from '../dist/index.mjs';
+import { capabilityCovered, normalizeCapability, toolNameGrantRefusal } from '../dist/index.mjs';
 
 const candidates = [
     process.env.LUMO_SDK_CONTRACT,
@@ -36,4 +37,13 @@ test('capability matching follows the contract cases', { skip: vectorPath ? fals
     }
     assert.ok(vector.normalize.length && vector.covers.length && vector.any_covers.length);
     assert.deepEqual(failures, []);
+});
+
+// The tool names that LumoAuth can grant and check (sdk-contract/vectors/tool-names.json).
+const toolNamesPath = candidates.map((dir) => join(dir, 'vectors', 'tool-names.json')).find((path) => existsSync(path));
+
+test('the tool name rule follows the contract cases', { skip: toolNamesPath ? false : 'sdk-contract not found (set LUMO_SDK_CONTRACT)' }, () => {
+    const cases = JSON.parse(readFileSync(toolNamesPath, 'utf8')).authorization_cases.filter((c) => c.tool !== '');
+    assert.ok(cases.length > 0);
+    for (const c of cases) assert.equal(toolNameGrantRefusal(c.tool) === undefined, c.valid, JSON.stringify(c));
 });

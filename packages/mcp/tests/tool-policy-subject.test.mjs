@@ -1,4 +1,5 @@
 // Whom the per-tool policy asks about when an agent acts for someone else.
+import './network-guard.mjs';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { lumoAuth } from '../dist/index.mjs';
@@ -34,7 +35,9 @@ test('an agent without the grant is refused, whatever the person may do', async 
 
 test("'both' needs the grant of each, 'subject' asks about the person", async () => {
     const both = { delegatedCalls: 'both' };
-    assert.deepEqual(await ask(DELEGATED, both), { allowed: true, asked: ['agent agent_agt_9', 'user user-1'] });
+    // The person first and the agent last: LumoAuth counts a use when it
+    // allows the agent's question, so that question comes when the rest is settled.
+    assert.deepEqual(await ask(DELEGATED, both), { allowed: true, asked: ['user user-1', 'agent agent_agt_9'] });
     assert.equal((await ask(DELEGATED, both, (s) => s.type === 'agent')).allowed, false);
     assert.equal((await ask(DELEGATED, both, (s) => s.type === 'user')).allowed, false);
     assert.deepEqual((await ask(DELEGATED, { delegatedCalls: 'subject' })).asked, ['user user-1']);

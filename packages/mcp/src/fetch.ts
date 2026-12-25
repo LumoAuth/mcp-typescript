@@ -22,7 +22,8 @@ export function challengeResponse(challenge: LumoAuthChallenge): Response {
         headers.set('WWW-Authenticate', challenge.wwwAuthenticate);
         headers.set('Access-Control-Expose-Headers', 'WWW-Authenticate');
     }
-    return new Response(JSON.stringify(challenge.body), { status: challenge.status, headers });
+    for (const [name, value] of Object.entries(challenge.answer?.headers ?? {})) headers.set(name, value);
+    return new Response(JSON.stringify(challenge.answer ? challenge.answer.document : challenge.body), { status: challenge.status, headers });
 }
 
 /** The discovery document for this request, or `undefined` for other paths. */
@@ -42,12 +43,45 @@ export async function fetchGate(
     options: ProtectOptions = {},
 ): Promise<LumoAuthInfo | Response> {
     try {
-        const info = await auth.authenticate({ method: request.method, url: request.url, headers: request.headers }, options);
-        if (options.toolScopes && request.method === 'POST' && request.body) {
-            const body: unknown = await request
-                .clone()
-                .json()
-                .catch(() => undefined);
+        const info = await auth.authenticate(
+            { method: request.method, url: request.url, headers: request.headers },
+            { requiredScopes: options.requiredScopes, stopCheck: 'none' },
+        );
+        let body: unknown;
+        if (request.method === 'POST' && (options.toolScopes || auth.readsRequestBody)) {
+            // Without secureTools() each tool call of the request is decided
+            // here, so a body that cannot be read is refused.
+            const decides = auth.decidesToolCallsOnRequest;
+            if (!request.body) {
+                // A request without a body calls no tool.
+                body = {};
+            } else if (!request.bodyUsed) {
+                // A body that was read before leaves `body` undefined (not read).
+                const text = await request
+                    .clone()
+                    .text()
+                    .catch(() => undefined);
+                if (text === '') {
+                    body = {};
+                } else if (text !== undefined) {
+                    try {
+                        body = JSON.parse(text);
+                    } catch {
+                        body = undefined;
+                        if (decides) {
+                            return challengeResponse(
+                                new LumoAuthChallenge(400, undefined, { error: 'invalid_request', error_description: 'The request body is not JSON.' }),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // With a server key: LumoAuth confirms that the token is still active.
+        // The check is strict unless the body shows that the request runs no
+        // state-changing tool.
+        await auth.checkRequest(info, request.method, body, new URL(request.url).pathname);
+        if (options.toolScopes && body !== undefined) {
             const challenge = await auth.toolScopeChallenge(info, body, options.toolScopes);
             if (challenge) return challengeResponse(challenge);
         }

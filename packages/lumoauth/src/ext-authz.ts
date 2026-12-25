@@ -1,15 +1,19 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import {
+    INACTIVE_TOKEN_MESSAGE,
     LumoAuthChallenge,
-    missingAuthorizationDetails,
-    normalizeAuthorizationDetails,
+    authorizeToolCall,
     parseTraceparent,
+    reportToolOutcome,
+    requestTraceparent,
     writeChallenge,
+    type ToolCallDecision,
     type AuthorizationDetail,
     type LumoAuthInfo,
     type LumoMcpAuth,
 } from '@lumoauth/mcp';
-import { inspect, refusedJitToolResult, refusedToolResult, unreadableBody, type Unreadable } from './jsonrpc';
+import { inspect, limitMeta, refusedJitToolResult, refusedToolResult, unreadableBody, type Unreadable } from './jsonrpc';
+import { amountFromArguments, type AmountArguments } from './outcomes';
 
 /**
  * Envoy HTTP `ext_authz` server (`envoy.filters.http.ext_authz`).
@@ -24,6 +28,19 @@ import { inspect, refusedJitToolResult, refusedToolResult, unreadableBody, type 
  *   `authorization_details` (`jit`) on the JSON-RPC body. With either of them
  *   on, a POST without a body, a part of a body, or a body that cannot be read
  *   for certain is refused: no rule could be applied to it.
+ * - With a server key (`LUMOAUTH_MCP_SERVER_KEY`), confirms each token with
+ *   LumoAuth (the stop check), follows the registration's switch for the
+ *   per-tool policy, and refuses a `tools/call` for a tool name that has no
+ *   approved definition at LumoAuth while tool pinning is in the mode
+ *   `enforce`. This service sees requests only, never the tool lists: the
+ *   check of a tool's definition itself needs `lumoauth secure`.
+ * - Redeems a person's approval at LumoAuth before it answers `200 OK`. The
+ *   digest of the call is computed over the body that Envoy sent, so the
+ *   service needs the whole body: a call whose arguments it does not have
+ *   in full is refused, never passed with an approval that was not redeemed.
+ * - Never sees the answers of the MCP server. Of the outcome of a call it
+ *   can only tell LumoAuth `not_run`, for a call that LumoAuth allowed and
+ *   that a later rule refused. `lumoauth secure` reports every outcome.
  * - Returns `200 OK` with verified `X-LumoAuth-*` identity headers (and
  *   optional `X-LumoAuth-Vault-<Slug>-Token` headers) for Envoy to inject
  *   into the upstream MCP server request.
@@ -56,7 +73,11 @@ export const ENVOY_HEADERS_TO_REMOVE = 'x-envoy-auth-headers-to-remove';
 
 export interface ExtAuthzOptions {
     auth: LumoMcpAuth;
-    /** Ask LumoAuth's per-tool policy on `tools/call` bodies. */
+    /**
+     * `true`: always ask LumoAuth's per-tool policy on `tools/call` bodies.
+     * Otherwise, with a server key the policy follows the switch on the
+     * registration, and without one it is off.
+     */
     toolPolicy?: boolean;
     /** Emit `X-LumoAuth-*` headers on `200 OK` responses (default `true`). */
     identityHeaders?: boolean;
@@ -64,6 +85,8 @@ export interface ExtAuthzOptions {
     publicPaths?: string[];
     /** Per-tool JIT / RAR `authorization_details` requirements. */
     jit?: Record<string, string | AuthorizationDetail | AuthorizationDetail[]>;
+    /** Per tool: the names of the arguments that hold the amount and the currency of a call (`--jit-amount`). */
+    jitAmount?: Record<string, AmountArguments>;
     /** Token Vault connections (`{ slug: connectionId }`) injected as `X-LumoAuth-Vault-<Slug>-Token`. */
     vaultConnections?: Record<string, string>;
     /** Maximum buffered body size in bytes (default 1 MiB). */
@@ -87,6 +110,11 @@ async function readBody(req: IncomingMessage, limit: number): Promise<Buffer | u
 const WITHOUT_BODY = new Set(['GET', 'HEAD', 'OPTIONS', 'DELETE']);
 
 const TOO_LARGE: Unreadable = { status: 413, code: -32600, message: 'The request body is too large to check' };
+
+/** The entry of `name` in a table of settings by tool name. A tool name such as `constructor` finds nothing. */
+function own<T>(table: Record<string, T> | undefined, name: string): T | undefined {
+    return table !== undefined && Object.prototype.hasOwnProperty.call(table, name) ? table[name] : undefined;
+}
 
 function header(req: IncomingMessage, name: string): string | undefined {
     const value = req.headers[name];
@@ -185,7 +213,14 @@ export function createExtAuthzServer(options: ExtAuthzOptions): Server {
         // A POST whose body Envoy did not send here (no `with_request_body`)
         // arrives empty, and is refused like any other body we cannot read.
         const carriesMessage = !WITHOUT_BODY.has(method) || body === undefined || body.length > 0;
-        if (carriesMessage && (options.toolPolicy || options.jit)) {
+        const runtime = auth.runtime;
+        // A rule that needs the tool name: the request is refused when the name cannot be read.
+        const toolRule =
+            Boolean(options.toolPolicy) ||
+            Boolean(options.jit) ||
+            auth.serverKeyRequired ||
+            (runtime !== undefined && (!runtime.config || runtime.config.toolPolicy.enabled || auth.inventory.enforcing));
+        if (carriesMessage && (toolRule || runtime)) {
             const partial = header(req, 'x-envoy-auth-partial-body') === 'true';
             const inspection =
                 body === undefined || partial
@@ -194,47 +229,82 @@ export function createExtAuthzServer(options: ExtAuthzOptions): Server {
                           contentEncoding: header(req, 'content-encoding'),
                           contentType: header(req, 'content-type'),
                       });
-            if (inspection.unreadable) {
+            if (inspection.unreadable && toolRule) {
                 log(`lumoauth ext-authz: refused a request of ${caller.sub}: ${inspection.unreadable.message}`);
                 writeJson(res, inspection.unreadable.status, unreadableBody(inspection.unreadable));
                 return;
             }
-            if (!caller.traceparent && inspection.traceparent) {
-                const parsedTp = parseTraceparent(inspection.traceparent);
-                if (parsedTp) {
-                    caller.traceparent = parsedTp.traceparent;
-                    caller.traceId ??= parsedTp.traceId;
-                }
-            }
-            if (options.toolPolicy) {
-                for (const call of inspection.toolCalls) {
-                    if (!(await auth.toolPolicy().isAllowed(caller, call.name))) {
-                        log(`lumoauth ext-authz: refused tool '${call.name}' for ${caller.sub}`);
-                        writeJson(
-                            res,
-                            403,
-                            refusedToolResult(call.id, `LumoAuth policy does not allow this caller to run '${call.name}'.`),
-                            { 'X-LumoAuth-Denied-Tool': call.name },
-                        );
+            if (inspection.unreadable) {
+                // No rule needs the tool name, but the request may still run
+                // a tool that changes state: the stop check is the strict one.
+                try {
+                    await auth.confirmActive(info, 'strict');
+                } catch (error) {
+                    if (error instanceof LumoAuthChallenge) {
+                        writeChallenge(res, error);
                         return;
                     }
+                    throw error;
                 }
             }
-            if (options.jit) {
-                for (const call of inspection.toolCalls) {
-                    const jitSpec = options.jit[call.name];
-                    if (!jitSpec) continue;
-                    const required = normalizeAuthorizationDetails(jitSpec);
-                    const missing = missingAuthorizationDetails(required, caller.authorizationDetails);
-                    if (missing.length > 0) {
-                        const jitRefusal = refusedJitToolResult(call.id, call.name, missing, caller.jitTokenError);
-                        writeJson(res, 403, jitRefusal.body, {
-                            'Insufficient-Authorization-Details': jitRefusal.headerValue,
-                            'WWW-Authenticate': `Bearer error="insufficient_authorization_details", error_description="JIT step-up required for tool '${call.name}'"`,
-                        });
-                        return;
-                    }
+            // A client that sends no traceparent header may name its trace in
+            // the message (`params._meta.traceparent`).
+            if (!parseTraceparent(header(req, 'traceparent'))) {
+                const inMessage = parseTraceparent(inspection.traceparent);
+                if (inMessage) {
+                    caller.traceparent = requestTraceparent(inMessage.traceparent);
+                    caller.traceId = inMessage.traceId;
                 }
+            }
+            const allowed: Array<{ name: string; decision: ToolCallDecision }> = [];
+            for (const call of inspection.toolCalls) {
+                // The same decision as `lumoauth secure`, with one difference:
+                // this service never sees a tool list, so tool pinning goes by
+                // the tool name that LumoAuth has an approved definition for.
+                // An approval is redeemed for the call as Envoy sent it. The
+                // digest needs the whole arguments: without them, a tool with
+                // an approval rule is refused.
+                const amountArguments = own(options.jitAmount, call.name);
+                const decision = await authorizeToolCall({
+                    auth,
+                    tool: call.name,
+                    info,
+                    arguments: call.arguments,
+                    argumentsComplete: body !== undefined && !partial,
+                    requestId: call.id ?? undefined,
+                    amountOption: `The flag --jit-amount ${call.name}=<amountArg>,<currencyArg>`,
+                    rules: {
+                        policy: Boolean(options.toolPolicy),
+                        jit: own(options.jit, call.name),
+                        amount: amountArguments ? amountFromArguments(amountArguments) : undefined,
+                    },
+                    pin: 'name',
+                });
+                if (decision.allowed) {
+                    allowed.push({ name: call.name, decision });
+                    continue;
+                }
+                log(`lumoauth ext-authz: refused tool '${call.name}' for ${caller.sub} (${decision.reason ?? 'refused'})`);
+                // The request is refused whole: the calls that LumoAuth allowed before this one do not run.
+                for (const earlier of allowed) reportToolOutcome(auth, earlier.name, earlier.decision, { outcome: 'not_run', errorCode: 'batch_refused' });
+                if (decision.reason === 'token_inactive') {
+                    writeChallenge(res, auth.challenge(await auth.ready(), 401, { error: 'invalid_token', description: INACTIVE_TOKEN_MESSAGE }));
+                    return;
+                }
+                if (decision.missingDetails) {
+                    const jitRefusal = refusedJitToolResult(call.id, call.name, decision.missingDetails, decision.jitTokenError, decision.message);
+                    writeJson(res, 403, jitRefusal.body, {
+                        'Insufficient-Authorization-Details': jitRefusal.headerValue,
+                        'WWW-Authenticate': `Bearer error="insufficient_authorization_details", error_description="JIT step-up required for tool '${call.name}'"`,
+                    });
+                    return;
+                }
+                const unreachable = decision.reason === 'lumoauth_unreachable' || decision.reason === 'not_configured';
+                writeJson(res, unreachable ? 503 : 403, refusedToolResult(call.id, decision.message ?? `Tool '${call.name}' is refused.`, limitMeta(decision)), {
+                    'X-LumoAuth-Denied-Tool': call.name,
+                    ...(decision.retryAfter !== undefined ? { 'Retry-After': String(decision.retryAfter) } : {}),
+                });
+                return;
             }
         }
 
@@ -249,7 +319,10 @@ export function createExtAuthzServer(options: ExtAuthzOptions): Server {
             if (caller.traceId) upstreamHeaders['x-lumoauth-trace-id'] = caller.traceId;
             if (caller.isJit) upstreamHeaders['x-lumoauth-is-jit'] = 'true';
         }
-        if (caller.traceparent) {
+        // Envoy replaces a header that this answer sets. A traceparent of the
+        // client is passed on as it is; without one, the upstream receives the
+        // trace context that the calls to LumoAuth carried.
+        if (caller.traceparent && header(req, 'traceparent') === undefined) {
             upstreamHeaders.traceparent = caller.traceparent;
         }
         if (options.vaultConnections) {

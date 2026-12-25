@@ -1,5 +1,6 @@
 // A fake LumoAuth organization for the tests: signing key, JWKS, discovery,
 // the hosted MCP registration, the token endpoint and the tool-authorize API.
+import './network-guard.mjs';
 import { generateKeyPairSync, sign } from 'node:crypto';
 
 export const ISSUER = 'https://app.lumoauth.dev/orgs/acme/api/v1';
@@ -98,10 +99,17 @@ export const AGENT = { clientId: 'agt_vault', clientSecret: 'agent-secret' };
 
 /**
  * `fakeLumoAuth({ allowedTools })` -> { fetch, calls }. `calls` records the
- * tool-authorize requests; `allowedTools` decides them.
+ * tool-authorize requests; `allowedTools` decides them. `redeem(token, body)`
+ * answers jit/redeem with `{ status, body }`; by default every approval is
+ * confirmed.
  */
-export function fakeLumoAuth({ allowedTools = new Set(), registration = registrationDocument(), failPolicy = false } = {}) {
-    const calls = { authorize: [], token: 0, agentToken: [], vault: [] };
+export function fakeLumoAuth({
+    allowedTools = new Set(),
+    registration = registrationDocument(),
+    failPolicy = false,
+    redeem = () => ({ status: 200, body: { redeemed: true } }),
+} = {}) {
+    const calls = { authorize: [], token: 0, agentToken: [], vault: [], redeem: [] };
     const json = (body, status = 200) =>
         new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
     const fetch = async (input, init = {}) => {
@@ -142,6 +150,14 @@ export function fakeLumoAuth({ allowedTools = new Set(), registration = registra
                 { allowed, subject: body.subject, resource: { type: 'mcp_tool', id: `${SERVER_ID}/${body.tool}` } },
                 allowed ? 200 : 403,
             );
+        }
+        if (url === `${ISSUER}/jit/redeem`) {
+            const headers = new Headers(init.headers);
+            const token = /^Bearer (.+)$/.exec(headers.get('authorization') ?? '')?.[1] ?? '';
+            const body = JSON.parse(String(init.body));
+            calls.redeem.push({ token, body, traceparent: headers.get('traceparent') ?? undefined });
+            const answer = redeem(token, body);
+            return json(answer.body, answer.status);
         }
         const vaultMatch = new RegExp(`^${ISSUER}/agents/me/connections/([^/]+)/token$`).exec(url);
         if (vaultMatch) {
