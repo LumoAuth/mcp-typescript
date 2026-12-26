@@ -7,7 +7,7 @@ import { StdioBridge } from './stdio';
 import { startUpstream, waitForUpstream } from './supervise';
 import { readUpstreamToolsAsClient } from './upstream-tools';
 
-const VERSION = '2.1.0';
+const VERSION = '3.0.0';
 
 const HELP = `lumoauth: put LumoAuth in front of an MCP server
 
