@@ -214,4 +214,9 @@ jobs:
           mkdir check && cd check
           npm init -y >/dev/null
           npm install --ignore-scripts --no-audit --no-fund "${specs[@]}"
-          npm audit signatures
+          # The attestations endpoint can answer 404 for some minutes after npm serves the version.
+          for _ in $(seq 20); do
+            if npm audit signatures; then exit 0; fi
+            sleep 30
+          done
+          echo "::error::npm audit signatures still fails after ten minutes"; exit 1
