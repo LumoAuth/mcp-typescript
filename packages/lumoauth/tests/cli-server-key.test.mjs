@@ -16,6 +16,7 @@ import { startFakeUpstream, tool } from './fake-upstream.mjs';
 const CLI = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
 const run = promisify(execFile);
 const SECRET = SERVER_KEY.slice(5);
+const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 
 /** Run the binary; resolves with the exit code and both outputs, also when it fails. */
 async function cli(args, env = {}) {
@@ -204,7 +205,6 @@ describe('lumoauth binary with a server key', () => {
     });
 
     test('the version of the binary is the version of the package', async () => {
-        const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
         assert.equal((await cli(['--version'])).stdout.trim(), manifest.version);
         assert.equal(manifest.dependencies['@lumoauth/mcp'], `^${manifest.version}`);
         // The release workflow looks for exactly this line.
@@ -245,7 +245,7 @@ describe('lumoauth binary with a server key', () => {
             const own = upstream.seen.slice(seenBefore);
             assert.deepEqual(own.map((entry) => entry.body?.method ?? entry.method), ['initialize', 'notifications/initialized', 'tools/list', 'DELETE']);
             for (const entry of own) assert.equal(entry.headers.authorization, undefined);
-            assert.deepEqual(fake.calls.tools.at(-1).client, { name: 'lumoauth', version: '2.1.0' });
+            assert.deepEqual(fake.calls.tools.at(-1).client, { name: 'lumoauth', version: manifest.version });
             assert.equal((await fetch('http://127.0.0.1:18767/mcp', { method: 'POST', body: '{}' })).status, 401);
         } finally {
             child.kill('SIGTERM');

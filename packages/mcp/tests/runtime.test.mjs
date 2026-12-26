@@ -13,6 +13,7 @@ import {
     KEY_REQUIRED_MESSAGE,
     ToolInventory,
     UNCHECKED_BODY_MESSAGE,
+    VERSION,
     authorizeToolCall,
     callDigest,
     lumoAuth,
@@ -133,7 +134,7 @@ describe('tool pinning in secureTools (mode enforce)', () => {
         assert.equal(fake.calls.tools.length, 1);
         const report = fake.calls.tools[0];
         assert.equal(report.complete, true);
-        assert.deepEqual(report.client, { name: '@lumoauth/mcp', version: '2.1.0' });
+        assert.deepEqual(report.client, { name: '@lumoauth/mcp', version: VERSION });
         // The hash is the hash of the tool as the client received it.
         for (const tool of body.result.tools) {
             const reported = report.tools.find((entry) => entry.definition.name === tool.name);
