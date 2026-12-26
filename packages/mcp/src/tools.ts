@@ -11,6 +11,7 @@ import {
 } from '@lumoauth/shared';
 import type { LumoAuthInfo, LumoCaller, LumoMcpAuth } from './auth';
 import { approvalSourceOf, approvalsOf } from './approval';
+import { printable } from './printable';
 import {
     APPROVAL_NOT_CONFIRMED_MESSAGE,
     authorizeToolCall,
@@ -183,6 +184,8 @@ export class ServerToken {
                 // agent: all its capabilities, the full credential).
                 ...(this.scopes.length > 0 ? { scope: this.scopes.join(' ') } : {}),
             }).toString(),
+            // The body has the client secret: a 307 would send it to another host.
+            redirect: 'error',
         });
         const body = (await response.json().catch(() => ({}))) as { access_token?: unknown; expires_in?: unknown };
         if (!response.ok || typeof body.access_token !== 'string') {
@@ -321,6 +324,8 @@ export class ToolPolicy {
         const serverToken = new ServerToken(`${auth.issuer}/oauth/token`, auth.clientId, auth.clientSecret, fetchFn);
         this.serverToken = serverToken;
         const tracedFetch: typeof globalThis.fetch = (input, init) => {
+            // Only LumoAuth itself may answer whether a caller has a grant.
+            init = { ...init, redirect: 'error' };
             const tp = this.traceStore.getStore();
             if (!tp) return fetchFn(input, init);
             const headers = new Headers(init?.headers);
@@ -420,7 +425,7 @@ export class ToolPolicy {
         try {
             answer = await this.decide(question, traceparent);
         } catch (error) {
-            console.warn(`[lumoauth] tool authorization failed for '${question.tool}', refusing:`, (error as Error).message);
+            console.warn(`[lumoauth] tool authorization failed for '${printable(question.tool)}', refusing:`, (error as Error).message);
             return { allowed: false, failed: true };
         }
         this.remember(key, answer);
@@ -654,10 +659,13 @@ export class VaultClient {
             if (expiresAt) {
                 const parsedMs = Date.parse(expiresAt);
                 if (!Number.isNaN(parsedMs)) {
-                    until = Math.max(Date.now(), parsedMs - 30_000);
+                    // Never longer than `cacheTtl`: a connection that is
+                    // revoked stops working here within that time.
+                    until = Math.min(until, parsedMs - 30_000);
                 }
             }
             if (until > Date.now()) {
+                if (this.cache.size >= 1000) this.prune();
                 this.cache.set(cacheKey, { token: vaultToken, until });
             }
         }
@@ -678,6 +686,16 @@ export class VaultClient {
 
     clearCache(): void {
         this.cache.clear();
+    }
+
+    /** Drop the expired tokens, and the oldest ones while the cache is still full. */
+    private prune(): void {
+        const now = Date.now();
+        for (const [key, entry] of this.cache) if (entry.until <= now) this.cache.delete(key);
+        for (const key of this.cache.keys()) {
+            if (this.cache.size < 1000) break;
+            this.cache.delete(key);
+        }
     }
 
     private async send(
@@ -703,6 +721,8 @@ export class VaultClient {
                     method,
                     headers,
                     body: payload !== undefined ? JSON.stringify(payload) : undefined,
+                    // The answer is a credential for the caller: only LumoAuth itself may give it.
+                    redirect: 'error',
                 });
             } catch (error) {
                 throw new LumoAuthNetworkError(
@@ -1041,6 +1061,13 @@ function resolveToolJit(
 type ListResult = { tools?: unknown[]; nextCursor?: unknown } | undefined;
 type ListHandler = (request: unknown, extra: unknown) => Promise<unknown>;
 
+/** The handler of a task tool (SDK v1, `experimental.tasks.registerToolTask`). */
+interface TaskHandlerLike {
+    createTask: Handler;
+    getTask?: Handler;
+    getTaskResult?: Handler;
+}
+
 interface SdkServerLike {
     registerTool?: (name: string, config: unknown, callback: Handler) => unknown;
     tool?: (name: string, ...rest: unknown[]) => unknown;
@@ -1048,11 +1075,12 @@ interface SdkServerLike {
     _registeredTools?: Record<
         string,
         {
-            handler?: Handler;
-            update?: (updates: { callback: Handler }) => void;
+            handler?: Handler | TaskHandlerLike;
+            update?: (updates: { callback: Handler | TaskHandlerLike }) => void;
         }
     >;
     server?: {
+        setRequestHandler?: (...args: unknown[]) => unknown;
         _requestHandlers?: Map<string, ListHandler>;
         /** SDK v2: the codec of the negotiated protocol revision. */
         _negotiatedWireCodec?: () => { encodeResult?: (method: string, result: unknown) => unknown };
@@ -1094,11 +1122,22 @@ function wireToolList(target: SdkServerLike, result: { tools: unknown[] }): unkn
  * definition is hashed as a client receives it, the list is reported to
  * LumoAuth, and in the mode `enforce` a tool that is not approved is left
  * out of `tools/list` and its calls are refused.
+ *
+ * A callback that `tool.update()` replaces, a renamed tool and a task tool
+ * are guarded too: each `tools/call` makes sure of it before the tool runs.
+ * For a task tool the check is made when the task is created, and the
+ * outcome report says what became of that step.
  */
 export function secureServerTools<S extends object>(auth: LumoMcpAuth, server: S, options: SecureToolsOptions = {}): S {
     const target = server as SdkServerLike;
+    if (typeof target.registerTool !== 'function') {
+        throw new LumoAuthConfigError(
+            'auth.secureTools() takes the McpServer of the MCP SDK. It cannot guard the tools of a low-level Server. For such a server, ' +
+                'leave auth.secureTools() out: auth.protect() and auth.gate() then check each tool call, with a server key ' +
+                '(LUMOAUTH_MCP_SERVER_KEY). Or wrap the work of each tool with auth.guard().',
+        );
+    }
     auth.toolChecksInstalled = true;
-    auth.allToolsSecured = true;
 
     const toolOptionsMap = new Map<string, GuardOptions>();
 
@@ -1115,6 +1154,31 @@ export function secureServerTools<S extends object>(auth: LumoMcpAuth, server: S
         };
         toolOptionsMap.set(name, combined);
         return combined;
+    };
+
+    // What was put in place of each tool's handler, so that a handler that
+    // is not ours, or is ours for another name, is seen when a call arrives.
+    type ToolEntry = NonNullable<SdkServerLike['_registeredTools']>[string];
+    const secured = new WeakMap<object, { name: string; raw: Handler | TaskHandlerLike; guarded: Handler | TaskHandlerLike }>();
+    const guardAny = (name: string, raw: Handler | TaskHandlerLike): Handler | TaskHandlerLike => {
+        if (typeof raw === 'function') return guardHandler(auth, name, raw, guardOptions(name, raw), loadTools);
+        return {
+            createTask: guardHandler(auth, name, raw.createTask.bind(raw), guardOptions(name, raw.createTask), loadTools),
+            getTask: raw.getTask?.bind(raw),
+            getTaskResult: raw.getTaskResult?.bind(raw),
+        };
+    };
+    const secureEntry = (name: string, entry: ToolEntry): void => {
+        const known = secured.get(entry);
+        const current = entry.handler;
+        if (known && known.guarded === current && known.name === name) return;
+        const raw = known && known.guarded === current ? known.raw : current;
+        const guardable = typeof raw === 'function' || (typeof raw === 'object' && raw !== null && typeof raw.createTask === 'function');
+        if (!guardable) throw new LumoAuthConfigError(`auth.secureTools() cannot guard the tool '${name}': its handler has an unknown form.`);
+        const guarded = guardAny(name, raw);
+        if (typeof entry.update === 'function') entry.update({ callback: guarded });
+        else entry.handler = guarded;
+        secured.set(entry, { name, raw, guarded });
     };
 
     let originalList: ListHandler | undefined;
@@ -1140,10 +1204,32 @@ export function secureServerTools<S extends object>(auth: LumoMcpAuth, server: S
         // arguments that were sent, not over the form that the SDK validated.
         const callTool = handlers.get('tools/call');
         if (callTool) {
-            handlers.set('tools/call', (request: unknown, extra: unknown) => {
+            const guardedCall: ListHandler = async (request: unknown, extra: unknown) => {
                 const { id, params } = (request ?? {}) as { id?: unknown; params?: { name?: unknown; arguments?: unknown } | null };
+                const tools = target._registeredTools;
+                if (typeof params?.name === 'string' && tools && Object.prototype.hasOwnProperty.call(tools, params.name)) {
+                    secureEntry(params.name, tools[params.name]);
+                }
                 return wireCall.run({ name: params?.name, arguments: params?.arguments, id }, () => callTool(request, extra));
-            });
+            };
+            handlers.set('tools/call', guardedCall);
+            // From here on no tool of this server runs unchecked, so
+            // protect() leaves the decision to this handler.
+            auth.allToolsSecured = true;
+            const low = target.server;
+            const setHandler = low?.setRequestHandler;
+            if (low && typeof setHandler === 'function') {
+                low.setRequestHandler = (...args: unknown[]) => {
+                    const result = setHandler.apply(low, args);
+                    if (handlers.get('tools/call') !== guardedCall) {
+                        handlers.set('tools/call', guardedCall);
+                        throw new LumoAuthConfigError(
+                            'auth.secureTools() guards the tools of this McpServer, so its tools/call handler cannot be replaced. Register the tool with registerTool().',
+                        );
+                    }
+                    return result;
+                };
+            }
         }
 
         handlers.set('tools/list', async (request: unknown, extra: unknown) => {
@@ -1198,31 +1284,31 @@ export function secureServerTools<S extends object>(auth: LumoMcpAuth, server: S
     // Wrap any tools that were already registered before secureServerTools() was called
     if (target._registeredTools && typeof target._registeredTools === 'object') {
         for (const [name, entry] of Object.entries(target._registeredTools)) {
-            if (entry && typeof entry.handler === 'function' && typeof entry.update === 'function') {
-                const opts = guardOptions(name, entry.handler);
-                entry.update({ callback: guardHandler(auth, name, entry.handler, opts, loadTools) });
-            }
+            if (entry) secureEntry(name, entry);
         }
     }
 
     ensureListFilterInstalled();
 
-    if (typeof target.registerTool === 'function') {
-        const register = target.registerTool.bind(server);
-        target.registerTool = (name, config, callback) => {
-            const opts = guardOptions(name, callback);
-            const res = register(name, config, guardHandler(auth, name, callback, opts, loadTools));
-            ensureListFilterInstalled();
-            return res;
-        };
-    }
+    const remember = (name: string, raw: Handler, guarded: Handler, entry: unknown) => {
+        if (typeof entry === 'object' && entry !== null) secured.set(entry, { name, raw, guarded });
+    };
+    const register = target.registerTool.bind(server);
+    target.registerTool = (name, config, callback) => {
+        const guarded = guardHandler(auth, name, callback, guardOptions(name, callback), loadTools);
+        const res = register(name, config, guarded);
+        remember(name, callback, guarded, res);
+        ensureListFilterInstalled();
+        return res;
+    };
     if (typeof target.tool === 'function') {
         const legacy = target.tool.bind(server);
         target.tool = (name: string, ...rest: unknown[]) => {
             const callback = rest.pop();
             if (typeof callback !== 'function') return legacy(name, ...rest, callback);
-            const opts = guardOptions(name, callback as Handler);
-            const res = legacy(name, ...rest, guardHandler(auth, name, callback as Handler, opts, loadTools));
+            const guarded = guardHandler(auth, name, callback as Handler, guardOptions(name, callback as Handler), loadTools);
+            const res = legacy(name, ...rest, guarded);
+            remember(name, callback as Handler, guarded, res);
             ensureListFilterInstalled();
             return res;
         };

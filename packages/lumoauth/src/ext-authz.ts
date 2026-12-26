@@ -4,6 +4,7 @@ import {
     LumoAuthChallenge,
     authorizeToolCall,
     parseTraceparent,
+    printable,
     reportToolOutcome,
     requestTraceparent,
     writeChallenge,
@@ -14,6 +15,7 @@ import {
 } from '@lumoauth/mcp';
 import { inspect, limitMeta, refusedJitToolResult, refusedToolResult, unreadableBody, type Unreadable } from './jsonrpc';
 import { amountFromArguments, type AmountArguments } from './outcomes';
+import { announcesBody, isPublicRequest, rawPathOf } from './public-path';
 
 /**
  * Envoy HTTP `ext_authz` server (`envoy.filters.http.ext_authz`).
@@ -81,7 +83,7 @@ export interface ExtAuthzOptions {
     toolPolicy?: boolean;
     /** Emit `X-LumoAuth-*` headers on `200 OK` responses (default `true`). */
     identityHeaders?: boolean;
-    /** Paths allowed without authentication (e.g. `/healthz`, `/readyz`). */
+    /** Paths that a GET or HEAD without a body may read without a token (default `/healthz`, `/readyz`). */
     publicPaths?: string[];
     /** Per-tool JIT / RAR `authorization_details` requirements. */
     jit?: Record<string, string | AuthorizationDetail | AuthorizationDetail[]>;
@@ -154,7 +156,7 @@ export function createExtAuthzServer(options: ExtAuthzOptions): Server {
         const remove = new Set<string>([...IDENTITY_HEADERS, JIT_TOKEN_HEADER, ...vaultHeaders]);
         for (const name of Object.keys(req.headers)) {
             const lower = name.toLowerCase();
-            if (lower.startsWith(IDENTITY_PREFIX)) remove.add(lower);
+            if (lower.replace(/_/g, '-').startsWith(IDENTITY_PREFIX)) remove.add(lower);
         }
         res.statusCode = 200;
         for (const [name, value] of Object.entries(headers)) {
@@ -174,10 +176,12 @@ export function createExtAuthzServer(options: ExtAuthzOptions): Server {
         // check) or the DPoP `htm`/`htu`.
         const method = req.method ?? 'GET';
         const rawPath = req.url ?? '/';
-        const url = new URL(rawPath, 'http://ext-authz.invalid');
+        // Envoy forwards the path as the client wrote it, so the decision to
+        // skip the token check goes by that path too, never by a normalised one.
+        const path = rawPathOf(req);
 
         // Health checks for the ext_authz container itself or public upstream paths
-        if (publicPaths.includes(url.pathname)) {
+        if (isPublicRequest(req, publicPaths)) {
             allow(req, res, {});
             return;
         }
@@ -185,8 +189,8 @@ export function createExtAuthzServer(options: ExtAuthzOptions): Server {
         // OAuth discovery documents: returning 200 OK with the metadata JSON body
         // both allows the request through Envoy ext_authz AND serves the document
         // directly when Envoy routes /.well-known/* to this cluster.
-        const discovery = await auth.discoveryResponse(method, url.pathname);
-        if (discovery) {
+        const discovery = await auth.discoveryResponse(method, path);
+        if (discovery && !(discovery.status === 200 && announcesBody(req))) {
             if (discovery.status === 200) {
                 allow(req, res, discovery.headers, discovery.body);
                 return;
@@ -194,6 +198,14 @@ export function createExtAuthzServer(options: ExtAuthzOptions): Server {
             res.statusCode = discovery.status;
             for (const [k, v] of Object.entries(discovery.headers)) res.setHeader(k, v);
             res.end(discovery.body);
+            return;
+        }
+        // Envoy sends `/.well-known/*` here as an ordinary route, and then the
+        // client itself receives this answer. A `200 OK` for the upstream
+        // carries identity headers and Token Vault tokens, so there is none
+        // for these paths.
+        if (path.startsWith('/.well-known/')) {
+            writeJson(res, 404, { error: 'not_found' });
             return;
         }
 
@@ -230,7 +242,7 @@ export function createExtAuthzServer(options: ExtAuthzOptions): Server {
                           contentType: header(req, 'content-type'),
                       });
             if (inspection.unreadable && toolRule) {
-                log(`lumoauth ext-authz: refused a request of ${caller.sub}: ${inspection.unreadable.message}`);
+                log(`lumoauth ext-authz: refused a request of ${printable(caller.sub)}: ${inspection.unreadable.message}`);
                 writeJson(res, inspection.unreadable.status, unreadableBody(inspection.unreadable));
                 return;
             }
@@ -284,7 +296,7 @@ export function createExtAuthzServer(options: ExtAuthzOptions): Server {
                     allowed.push({ name: call.name, decision });
                     continue;
                 }
-                log(`lumoauth ext-authz: refused tool '${call.name}' for ${caller.sub} (${decision.reason ?? 'refused'})`);
+                log(`lumoauth ext-authz: refused tool '${printable(call.name)}' for ${printable(caller.sub)} (${decision.reason ?? 'refused'})`);
                 // The request is refused whole: the calls that LumoAuth allowed before this one do not run.
                 for (const earlier of allowed) reportToolOutcome(auth, earlier.name, earlier.decision, { outcome: 'not_run', errorCode: 'batch_refused' });
                 if (decision.reason === 'token_inactive') {

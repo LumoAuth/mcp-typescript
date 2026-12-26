@@ -52,16 +52,25 @@ Options:
   --issuer <url>         Organization issuer, for a custom domain (LUMOAUTH_ISSUER)
   --upstream <url>       The MCP endpoint to protect, e.g. http://127.0.0.1:8000/mcp
   --stdio                The command after -- is a stdio MCP server
+  --max-sessions <n>     With --stdio: most sessions, each with a process (default 100)
+  --max-sessions-per-caller <n>
+                         With --stdio: most sessions of one caller (default 20)
+  --session-idle-timeout <minutes>
+                         With --stdio: close a session that is not used (default 30)
+  --pass-env <name>      Give the command after -- this LumoAuth credential of the
+                         environment too, which it does not get by default; repeatable
   --ext-authz            Run in Envoy HTTP ext_authz check mode
   --port <n>             Port to listen on (PORT, default 8080)
-  --host <address>       Address to listen on (default 0.0.0.0)
+  --host <address>       Address to listen on (default 0.0.0.0; 127.0.0.1 with
+                         ext-authz)
   --path <path>          Public path of the MCP endpoint (default: the Resource URI's path, or /mcp)
   --public-url <url>     Public URL of this service's root, for the DPoP check: a proof
                          must name this URL plus the request path (default: the
                          Resource URI's origin). Set it when a proxy in front
                          removes a path prefix, e.g. https://gw.example.com/invoices
   --scope <scope>        A scope every request needs; repeat for more
-  --public <path>        Forward this path without a token (health checks); repeatable
+  --public <path>        Let GET and HEAD read this path without a token (health
+                         checks); repeatable
   --jit <tool=type[:a]>  Require a JIT/RAR grant for a tool (e.g. refund=payment:refund); repeatable.
                          LumoAuth confirms the approval for each call before the tool runs
   --jit-amount <tool=amountArg,currencyArg>
@@ -265,6 +274,13 @@ function exitAfterClose(auth: LumoMcpAuth): void {
         .then(() => setTimeout(exit, 200).unref());
 }
 
+function positiveNumber(flag: string, text: string | undefined): number | undefined {
+    if (text === undefined) return undefined;
+    const value = Number(text);
+    if (!Number.isInteger(value) || value < 1) throw new UsageError(`--${flag} needs a whole number above 0`);
+    return value;
+}
+
 async function secure(args: string[], command: string[], forceExtAuthz = false): Promise<void> {
     refuseKeyFlag(args);
     const { values } = parseArgs({
@@ -290,6 +306,10 @@ async function secure(args: string[], command: string[], forceExtAuthz = false):
             'outage-grace': { type: 'string' },
             'no-stop-checks': { type: 'boolean' },
             'no-outcome-reports': { type: 'boolean' },
+            'pass-env': { type: 'string', multiple: true },
+            'max-sessions': { type: 'string' },
+            'max-sessions-per-caller': { type: 'string' },
+            'session-idle-timeout': { type: 'string' },
         },
     });
     const isExtAuthz = forceExtAuthz || Boolean(values['ext-authz']);
@@ -339,7 +359,9 @@ async function secure(args: string[], command: string[], forceExtAuthz = false):
     const resourcePath = new URL(config.resource).pathname.replace(/\/+$/, '');
     const path = values.path ?? (resourcePath || '/mcp');
     const port = Number(values.port ?? process.env.PORT ?? 8080);
-    const host = values.host ?? '0.0.0.0';
+    // The answers of the check service carry identity headers and Token Vault
+    // tokens for Envoy, so other machines reach it only when --host says so.
+    const host = values.host ?? (isExtAuthz ? '127.0.0.1' : '0.0.0.0');
     if (!Number.isInteger(port) || port < 0 || port > 65535) throw new UsageError(`--port must be a port number, got '${values.port}'`);
 
     if (isExtAuthz) {
@@ -380,7 +402,7 @@ async function secure(args: string[], command: string[], forceExtAuthz = false):
 
     let child: ReturnType<typeof startUpstream> | undefined;
     if (values.upstream && command.length > 0) {
-        child = startUpstream(command);
+        child = startUpstream(command, values['pass-env']);
         child.on('exit', (code, signal) => {
             log(`lumoauth: the upstream command stopped (${signal ?? `exit code ${code}`})`);
             process.exit(code ?? 1);
@@ -388,7 +410,19 @@ async function secure(args: string[], command: string[], forceExtAuthz = false):
         await waitForUpstream(values.upstream, child);
     }
 
-    const bridge = values.stdio ? new StdioBridge({ command, auth, toolPolicy, log }) : undefined;
+    const idleMinutes = positiveNumber('session-idle-timeout', values['session-idle-timeout']);
+    const bridge = values.stdio
+        ? new StdioBridge({
+              command,
+              auth,
+              toolPolicy,
+              passEnv: values['pass-env'],
+              maxSessions: positiveNumber('max-sessions', values['max-sessions']),
+              maxSessionsPerCaller: positiveNumber('max-sessions-per-caller', values['max-sessions-per-caller']),
+              idleTimeoutMs: idleMinutes === undefined ? undefined : idleMinutes * 60_000,
+              log,
+          })
+        : undefined;
     const server = createSecureProxy({
         auth,
         upstream: values.upstream,

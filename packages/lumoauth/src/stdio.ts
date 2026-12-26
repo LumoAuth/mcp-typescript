@@ -9,7 +9,9 @@ import {
     type JSONRPCMessage,
 } from '@modelcontextprotocol/sdk/types.js';
 import { filterToolList, type LumoAuthInfo, type LumoCaller, type LumoMcpAuth } from '@lumoauth/mcp';
+import { withoutVariants } from './jsonrpc';
 import type { CallOutcomes } from './outcomes';
+import { childEnvironment } from './supervise';
 
 /**
  * Serves a stdio MCP server over Streamable HTTP: one child process per MCP
@@ -24,6 +26,9 @@ import type { CallOutcomes } from './outcomes';
  * pinning, the local rules and LumoAuth's per-tool policy. With a server
  * key it also reads the child's tool list itself, once the client has
  * finished the handshake and whenever the child says that its list changed.
+ *
+ * Each session costs a process, so their number is limited, for all callers
+ * and for each one, and a session that nobody uses is closed.
  */
 
 export interface StdioBridgeOptions {
@@ -34,6 +39,14 @@ export interface StdioBridgeOptions {
     toolPolicy?: boolean;
     /** Without `auth`: filters `tools/list` answers by name; returns the allowed names. */
     filterTools?: (caller: LumoCaller, names: string[]) => Promise<Set<string>>;
+    /** Credentials of `lumoauth` in the environment that the child is to have all the same. By default it gets none. */
+    passEnv?: readonly string[];
+    /** Most sessions, and so child processes, at one time (default 100). */
+    maxSessions?: number;
+    /** Most sessions of one caller at one time (default 20). */
+    maxSessionsPerCaller?: number;
+    /** A session without a request for this long is closed (default 30 minutes). The client then starts a new one. */
+    idleTimeoutMs?: number;
     log?: (line: string) => void;
 }
 
@@ -61,12 +74,26 @@ interface Session {
     progress: Map<string | number, string | number>;
     /** Tool calls that the proxy decided and whose answers have not come yet (outcome reports). */
     outcomes: Set<CallOutcomes>;
+    /** The client has its session id. */
+    started: boolean;
+    /** HTTP requests of this session that are open, an event stream included. */
+    open: number;
+    /** When the last of them ended (ms). */
+    usedAt: number;
+    /** The child's stop, while it runs: it ends when the process has ended. */
+    stopping?: Promise<void>;
 }
 
 type MessageRecord = Record<string, unknown> & { id?: string | number; method?: string; params?: Record<string, unknown> };
 
 function principal(caller: LumoCaller): string {
     return JSON.stringify([caller.issuer, caller.sub, caller.clientId ?? null]);
+}
+
+/** Stop the child of `session`. Every caller waits for the end of the process, not only the first one. */
+function stopChild(session: Session): Promise<void> {
+    session.stopping ??= session.child.close();
+    return session.stopping;
 }
 
 function jsonRpcError(res: ServerResponse, status: number, message: string): void {
@@ -78,6 +105,9 @@ function jsonRpcError(res: ServerResponse, status: number, message: string): voi
 
 export class StdioBridge {
     private readonly sessions = new Map<string, Session>();
+    /** Every session with a child process, also while it starts. */
+    private readonly alive = new Set<Session>();
+    private sweeper: ReturnType<typeof setInterval> | undefined;
     private readonly log: (line: string) => void;
 
     constructor(private readonly options: StdioBridgeOptions) {
@@ -181,6 +211,7 @@ export class StdioBridge {
                 session.outcomes.add(outcomes);
                 outcomes.start();
             }
+            this.track(session, res);
             await session.http.handleRequest(request, res, body);
             return;
         }
@@ -194,28 +225,86 @@ export class StdioBridge {
         if (!SUPPORTED_PROTOCOL_VERSIONS.includes(params.protocolVersion)) {
             params.protocolVersion = LATEST_PROTOCOL_VERSION;
         }
-        const session = await this.open(principal(caller));
-        await session.http.handleRequest(request, res, body);
+        // The transport refuses such a request too, but only after the child was started for it.
+        const accept = String(req.headers.accept ?? '');
+        if (!accept.includes('application/json') || !accept.includes('text/event-stream')) {
+            jsonRpcError(res, 406, 'Not Acceptable: Client must accept both application/json and text/event-stream');
+            return;
+        }
+        const owner = principal(caller);
+        const own = [...this.alive].filter((entry) => entry.owner === owner).length;
+        if (own >= (this.options.maxSessionsPerCaller ?? 20)) {
+            jsonRpcError(res, 429, 'Too many open sessions of this caller. Close one, or try again later');
+            return;
+        }
+        if (this.alive.size >= (this.options.maxSessions ?? 100)) {
+            this.log('lumoauth: refused a new session: the limit of open sessions is reached (--max-sessions)');
+            jsonRpcError(res, 503, 'Too many open sessions. Try again later');
+            return;
+        }
+        const session = await this.open(owner);
+        this.track(session, res);
+        try {
+            await session.http.handleRequest(request, res, body);
+        } finally {
+            // Refused by the transport: no client can use this child.
+            if (!session.started) await this.end(session);
+        }
+    }
+
+    /** Count an open request of `session`, for the idle limit. */
+    private track(session: Session, res: ServerResponse): void {
+        session.open += 1;
+        res.once('close', () => {
+            session.open -= 1;
+            session.usedAt = Date.now();
+        });
+        if (this.sweeper) return;
+        const idle = this.options.idleTimeoutMs ?? 30 * 60_000;
+        this.sweeper = setInterval(() => {
+            for (const entry of this.alive) {
+                if (entry.started && entry.open === 0 && Date.now() - entry.usedAt >= idle) void this.end(entry);
+            }
+        }, Math.min(60_000, Math.max(10, idle / 2)));
+        this.sweeper.unref();
+    }
+
+    /** Close a session and its child process. */
+    private async end(session: Session): Promise<void> {
+        await Promise.all([session.http.close(), stopChild(session)]).catch(() => undefined);
+        this.gone(session);
+    }
+
+    private gone(session: Session): void {
+        this.alive.delete(session);
+        const id = session.http.sessionId;
+        if (id !== undefined && this.sessions.get(id) === session) this.sessions.delete(id);
+        if (this.alive.size === 0 && this.sweeper) {
+            clearInterval(this.sweeper);
+            this.sweeper = undefined;
+        }
     }
 
     private async open(owner: string): Promise<Session> {
         const [command, ...args] = this.options.command;
-        const env: Record<string, string> = { ...getDefaultEnvironment() };
-        for (const [name, value] of Object.entries(process.env)) if (value !== undefined) env[name] = value;
+        const env = { ...getDefaultEnvironment(), ...childEnvironment(this.options.passEnv) };
         const child = new StdioClientTransport({ command, args, env, stderr: 'inherit' });
         let session: Session | undefined;
         const http = new StreamableHTTPServerTransport({
             sessionIdGenerator: () => randomUUID(),
             onsessioninitialized: (id) => {
-                if (session) this.sessions.set(id, session);
+                if (!session) return;
+                session.started = true;
+                this.sessions.set(id, session);
             },
             onsessionclosed: (id) => {
                 this.sessions.delete(id);
-                void child.close();
+                void stopChild(current);
             },
         });
-        session = { http, child, owner, listRequests: new Map(), progress: new Map(), own: new Map(), readAt: 0, outcomes: new Set() };
+        session = { http, child, owner, listRequests: new Map(), progress: new Map(), own: new Map(), readAt: 0, outcomes: new Set(), started: false, open: 0, usedAt: Date.now() };
         const current = session;
+        this.alive.add(current);
 
         http.onmessage = (message, extra) => {
             const record = message as MessageRecord;
@@ -238,21 +327,28 @@ export class StdioBridge {
             void this.relay(current, message);
         };
         http.onclose = () => {
-            void child.close();
+            void stopChild(current);
         };
         child.onclose = () => {
             // The child stopped: the calls that it did not answer may have run.
             for (const waiting of current.outcomes) waiting.end('failed', 'upstream_unreachable');
             current.outcomes.clear();
+            this.gone(current);
             void http.close();
         };
         child.onerror = (error) => this.log(`lumoauth: stdio server error: ${error.message}`);
-        await child.start();
-        await http.start();
+        try {
+            await child.start();
+            await http.start();
+        } catch (error) {
+            await this.end(current);
+            throw error;
+        }
         return current;
     }
 
-    private async relay(session: Session, message: JSONRPCMessage): Promise<void> {
+    private async relay(session: Session, received: JSONRPCMessage): Promise<void> {
+        const message = withoutVariants(received);
         const record = message as MessageRecord;
         let outgoing: JSONRPCMessage = message;
         if (record.id !== undefined && !('method' in record)) {
@@ -306,7 +402,7 @@ export class StdioBridge {
     }
 
     async close(): Promise<void> {
-        await Promise.all([...this.sessions.values()].map((s) => s.http.close()));
+        await Promise.all([...this.alive].map((session) => this.end(session)));
         this.sessions.clear();
     }
 }

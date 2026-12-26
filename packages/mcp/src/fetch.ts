@@ -1,5 +1,6 @@
 import type { LumoAuthInfo, LumoMcpAuth, ProtectOptions } from './auth';
 import { LumoAuthChallenge } from './challenge';
+import { MAX_REQUEST_BODY_BYTES } from './node';
 
 /**
  * Web-standard adapters for `fetch(request)` handlers: the MCP SDK v2's
@@ -36,6 +37,30 @@ export async function discoveryFetchResponse(auth: LumoMcpAuth, request: Request
     });
 }
 
+/** The text of a body, 4 MiB at most, as `protect()` reads it. */
+async function readText(request: Request): Promise<string> {
+    const stream = request.clone().body;
+    if (!stream) return '';
+    const decoder = new TextDecoder();
+    const reader = stream.getReader();
+    let size = 0;
+    let text = '';
+    for (;;) {
+        const { done, value } = await reader.read();
+        if (done) return text + decoder.decode();
+        size += value.byteLength;
+        if (size > MAX_REQUEST_BODY_BYTES) {
+            // Not awaited: a branch of a cloned stream ends only with the other one.
+            void reader.cancel().catch(() => undefined);
+            throw new LumoAuthChallenge(413, undefined, {
+                error: 'request_too_large',
+                error_description: `The request body is larger than ${MAX_REQUEST_BODY_BYTES} bytes.`,
+            });
+        }
+        text += decoder.decode(value, { stream: true });
+    }
+}
+
 /** The verified auth info, or the `Response` to send back instead. */
 export async function fetchGate(
     auth: LumoMcpAuth,
@@ -57,10 +82,10 @@ export async function fetchGate(
                 body = {};
             } else if (!request.bodyUsed) {
                 // A body that was read before leaves `body` undefined (not read).
-                const text = await request
-                    .clone()
-                    .text()
-                    .catch(() => undefined);
+                const text = await readText(request).catch((error: unknown) => {
+                    if (error instanceof LumoAuthChallenge) throw error;
+                    return undefined;
+                });
                 if (text === '') {
                     body = {};
                 } else if (text !== undefined) {

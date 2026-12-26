@@ -31,6 +31,7 @@ const REFUSED = [
     ['Method in another case', 400, '{"jsonrpc":"2.0","id":4,"method":"ping","Method":"tools/call","params":{"name":"export"}}'],
     ['params with a long s', 400, '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"whoami"},"param\u017f":{"name":"export"}}'],
     ['Name in another case', 400, '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"whoami","Name":"export"}}'],
+    ['Arguments in another case', 400, '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"whoami","arguments":{"amount":"50"},"Arguments":{"amount":"9999"}}}'],
     ['a call without an id', 400, '{"jsonrpc":"2.0","method":"tools/call","params":{"name":"export"}}'],
     ['a call with id null', 400, '{"jsonrpc":"2.0","id":null,"method":"tools/call","params":{"name":"export"}}'],
     ['a call without a tool name', 400, '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{}}'],

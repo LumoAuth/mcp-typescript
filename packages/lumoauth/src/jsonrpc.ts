@@ -51,7 +51,7 @@ function asId(value: unknown): JsonRpcId {
  * One spelling for keys that a case-insensitive JSON reader takes for the
  * same field (Go's `encoding/json` folds case, `\u017f` and `\u212a` included).
  */
-function fold(key: string): string {
+export function fold(key: string): string {
     return key.toUpperCase().toLowerCase();
 }
 
@@ -125,6 +125,9 @@ function inspectMessage(message: unknown, result: Inspection): Unreadable | unde
         if (typeof fields.name !== 'string' || hasVariantOf(fields, ['name'])) {
             return invalid('tools/call needs the name of one tool');
         }
+        // The approval is redeemed for `arguments`: a server that also reads
+        // `Arguments` would run the call with other values.
+        if (hasVariantOf(fields, ['arguments'])) return invalid('The field arguments must be in lower case');
         result.toolCalls.push({ id: asId(id), name: fields.name, arguments: fields.arguments });
     } else if (method === 'tools/list' && id !== undefined) {
         result.toolListIds.add(JSON.stringify(id));
@@ -236,13 +239,28 @@ export function refusedJitToolResult(
     };
 }
 
+/**
+ * An answer of the upstream without the members that spell a field of
+ * JSON-RPC or of a tool list in another case (`Tools` beside `tools`). A
+ * client that ignores case would read them, and nothing here screens them.
+ */
+export function withoutVariants<T extends object>(message: T): T {
+    const drop = <R extends object>(record: R, names: string[]): R =>
+        hasVariantOf(record, names) ? (Object.fromEntries(Object.entries(record).filter(([key]) => names.includes(key) || !names.includes(fold(key)))) as R) : record;
+    const clean = drop(message, ['jsonrpc', 'id', 'method', 'params', 'result', 'error']);
+    const result = (clean as { result?: unknown }).result;
+    if (typeof result !== 'object' || result === null || Array.isArray(result)) return clean;
+    const inner = drop(result, ['tools', 'nextcursor', 'nextCursor']);
+    return inner === result ? clean : { ...clean, result: inner };
+}
+
 type Decide = (toolNames: string[]) => Promise<Set<string>>;
 
 /** Filter the tools of one JSON-RPC message when it answers a `tools/list` request. */
 async function filterMessage(message: unknown, ids: Set<string>, decide: Decide): Promise<unknown> {
     if (typeof message !== 'object' || message === null) return message;
-    const response = message as { id?: unknown; result?: { tools?: unknown } };
-    if (!ids.has(JSON.stringify(response.id)) || !Array.isArray(response.result?.tools)) return message;
+    const response = (Array.isArray(message) ? message : withoutVariants(message)) as { id?: unknown; result?: { tools?: unknown } };
+    if (!ids.has(JSON.stringify(response.id)) || !Array.isArray(response.result?.tools)) return response;
     const tools = response.result.tools as Array<{ name?: unknown }>;
     const allowed = await decide(tools.map((t) => (typeof t.name === 'string' ? t.name : '')));
     return { ...response, result: { ...response.result, tools: tools.filter((t) => typeof t.name === 'string' && allowed.has(t.name)) } };
@@ -314,10 +332,10 @@ export function looksLikeToolList(message: AnswerMessage): boolean {
 
 async function screenOne(message: unknown, rules: AnswerRules): Promise<unknown> {
     if (typeof message !== 'object' || message === null || Array.isArray(message)) return message;
-    const answer = message as AnswerMessage;
+    const answer = withoutVariants(message as AnswerMessage);
     rules.onMessage?.(answer);
     if (answer.method === LIST_CHANGED) rules.onListChanged?.();
-    if (!looksLikeToolList(answer) || !rules.isList(answer)) return message;
+    if (!looksLikeToolList(answer) || !rules.isList(answer)) return answer;
     const result = answer.result as { tools: unknown[] };
     const tools = await rules.screen(result.tools, answer);
     return { ...answer, result: { ...result, tools } };

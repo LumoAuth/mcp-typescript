@@ -12,7 +12,7 @@
  */
 
 import { reportToolOutcome, type AmountSource, type LumoMcpAuth, type ToolCallDecision } from '@lumoauth/mcp';
-import type { JsonRpcId } from './jsonrpc';
+import { fold, type JsonRpcId } from './jsonrpc';
 
 /** A `tools/call` that the proxy decided and passes on. */
 export interface DecidedCall {
@@ -111,10 +111,15 @@ const own = (value: object, name: string): unknown =>
  * The amount rule of a tool, from the names of its two arguments. A call
  * that has neither argument sends no amount. A call that has one of them,
  * or a value that is no exact decimal amount, is refused by the decision.
+ * So is a call that spells one of the names in another case (`Amount` beside
+ * `amount`): a server that ignores case could run it with that other value.
  */
 export function amountFromArguments(names: AmountArguments): AmountSource {
     return (args: unknown) => {
         if (typeof args !== 'object' || args === null || Array.isArray(args)) return undefined;
+        const folded = [fold(names.amount), fold(names.currency)];
+        const isVariant = (key: string) => key !== names.amount && key !== names.currency && folded.includes(fold(key));
+        if (Object.keys(args).some(isVariant)) return { amount: undefined, currency: undefined } as unknown as ReturnType<AmountSource>;
         const amount = own(args, names.amount);
         const currency = own(args, names.currency);
         if (amount === undefined && currency === undefined) return undefined;

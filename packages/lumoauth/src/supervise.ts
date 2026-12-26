@@ -1,10 +1,33 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { connect } from 'node:net';
 
-/** Start the command that runs the upstream MCP server, sharing our stdio and environment. */
-export function startUpstream(command: string[]): ChildProcess {
+/** The credentials that `lumoauth` itself uses. The MCP server that it starts does not need them. */
+const OWN_SECRETS = [
+    'LUMOAUTH_MCP_SERVER_KEY',
+    'LUMOAUTH_MCP_CLIENT_SECRET',
+    'LUMOAUTH_AGENT_CLIENT_SECRET',
+    'LUMOAUTH_AGENT_TOKEN',
+    'AGENT_CLIENT_SECRET',
+];
+
+/**
+ * The environment of the MCP server that `lumoauth` starts: our own, without
+ * the credentials of `lumoauth`. `pass` names those that the server is to
+ * have all the same (`--pass-env`).
+ */
+export function childEnvironment(pass: readonly string[] = []): Record<string, string> {
+    const env: Record<string, string> = {};
+    for (const [name, value] of Object.entries(process.env)) {
+        // Windows ignores the case of a variable's name.
+        if (value !== undefined && (!OWN_SECRETS.includes(name.toUpperCase()) || pass.includes(name))) env[name] = value;
+    }
+    return env;
+}
+
+/** Start the command that runs the upstream MCP server, sharing our stdio. */
+export function startUpstream(command: string[], passEnv?: readonly string[]): ChildProcess {
     const [file, ...args] = command;
-    return spawn(file, args, { stdio: 'inherit', env: process.env });
+    return spawn(file, args, { stdio: 'inherit', env: childEnvironment(passEnv) });
 }
 
 function canConnect(host: string, port: number): Promise<boolean> {

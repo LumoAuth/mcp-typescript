@@ -343,7 +343,7 @@ When the server starts with a key and cannot read its settings from LumoAuth at 
 
 ## Per-tool authorization
 
-`auth.secureTools(server, options)` guards every tool on an SDK v1 or v2 `McpServer` (whether registered before or after `secureTools`) **and filters `tools/list` responses** so callers only see tools they are allowed to run:
+`auth.secureTools(server, options)` guards every tool on an SDK v1 or v2 `McpServer` (whether registered before or after `secureTools`) **and filters `tools/list` responses** so callers only see tools they are allowed to run. It throws for a low-level `Server`: leave the line out there, and `auth.protect()` or `auth.gate()` checks each tool call.
 
 ```ts
 const server = new McpServer({ name: 'invoices', version: '1.0.0' });

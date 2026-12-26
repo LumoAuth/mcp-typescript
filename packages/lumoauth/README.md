@@ -206,7 +206,7 @@ A tool's description and schema are instructions to the model. A server, or one 
 - It checks every `tools/list` answer that passes through, as JSON or in an event stream.
 - When your server sends `notifications/tools/list_changed`, `lumoauth` asks for the list again itself, and it passes the notification on to the client.
 
-With `--stdio`, `lumoauth` asks each new server process for its list after the handshake.
+With `--stdio`, `lumoauth` asks each new server process for its list after the handshake. The process does not get the credentials of `lumoauth` in its environment. A process of the same user can still read them from the system, so run a server that you do not trust as another user.
 
 LumoAuth approves the first complete list as it is. Every later change needs an administrator's approval:
 
@@ -338,11 +338,11 @@ A rule needs a message that `lumoauth` and your server read in the same way. Wit
 
 | Answer | When |
 | --- | --- |
-| `400` | The body is empty, not JSON in UTF-8 (or starts with a byte order mark), not JSON-RPC, names a field twice, or spells a field such as `method` in another case. A `tools/call` needs an `id` and a tool name. |
+| `400` | The body is empty, not JSON in UTF-8 (or starts with a byte order mark), not JSON-RPC, names a field twice, or spells a field such as `method` or `arguments` in another case. A `tools/call` needs an `id` and a tool name. |
 | `413` | The body is too large to check. |
 | `415` | The body has a `Content-Encoding`, or a `charset` other than UTF-8. |
 
-MCP clients send plain UTF-8 JSON, so they do not notice this rule. It applies to every path except the `--public` ones.
+MCP clients send plain UTF-8 JSON, so they do not notice this rule. It applies to every request except a `GET` or `HEAD` of a `--public` path.
 
 With a server key, the same care applies to the answers of your server, because a tool list can arrive in any of them. `lumoauth` answers `502` when your server sends a successful answer that claims to be JSON and is not. In an event stream, it drops a message that is not JSON and writes one line to the log.
 
@@ -468,7 +468,8 @@ npx lumoauth ext-authz --port 9001 --jit refund=payment_initiation:refund
 ```
 
 For each incoming request forwarded by Envoy (`envoy.filters.http.ext_authz`):
-- Returns `200 OK` for public health paths (`--public /healthz`) and serves RFC 9728 discovery documents at `/.well-known/*`.
+- Returns `200 OK` for a `GET` or `HEAD` of a public health path (`--public`, default `/healthz` and `/readyz`). Another method, a request with a body, or a path such as `/mcp/../healthz` needs a token.
+- Serves the RFC 9728 discovery documents. It answers every other path below `/.well-known/` with `404`.
 - Returns `401` or `403` with `WWW-Authenticate` challenges when the Bearer or DPoP token is missing or invalid.
 - Inspects buffered JSON-RPC `tools/call` bodies (`with_request_body` in Envoy) to enforce LumoAuth's per-tool grants and `--jit` step-up requirements before the request reaches the upstream pod. A body that it [cannot check](#requests-that-cannot-be-checked) is refused.
 - With the server key, asks LumoAuth whether the token is still active ([stop checks](#how-fast-a-stop-takes-effect)), and follows the registration's **Per-tool grants** switch and its [limits](#limits).
@@ -487,14 +488,18 @@ Your Envoy configuration must:
 
 - send the whole body to the check service: `with_request_body` with `allow_partial_message: false`. Envoy then answers a body above `max_request_bytes` with `413`. The check service rejects a part of a body;
 - pass the client's `x-lumoauth-*` headers to the check service (`allowed_headers` with the prefix `x-lumoauth-`);
-- let the answer set them on the upstream request (`allowed_upstream_headers` with the same prefix).
+- let the answer set them on the upstream request (`allowed_upstream_headers` with the same prefix);
+- resolve the path before the check: `normalize_path: true`, `merge_slashes: true` and `path_with_escaped_slashes_action: REJECT_REQUEST`. The check service and your MCP server then read the same path;
+- drop header names with an underscore (`headers_with_underscores_action: DROP_HEADER`), because some servers read `x_lumoauth_subject` as `x-lumoauth-subject`.
 
-The included configuration does all three. It also removes the identity headers of the client before the check, with a `header_mutation` filter, and it never lets `ext_authz` fail open.
+The included configuration does all five. It also removes the identity headers of the client before the check, with a `header_mutation` filter, and it never lets `ext_authz` fail open.
+
+**Keep the check service private.** Its answers carry the identity headers and the Token Vault tokens for Envoy, so it listens on `127.0.0.1` by default. When Envoy runs in another pod or on another machine, start it with `--host 0.0.0.0` and let only Envoy reach the port, for example with a Kubernetes NetworkPolicy.
 
 **DPoP behind Envoy.** Envoy's check request carries the client's method and path. A DPoP proof must name the URL that the client called (`htu`), and the check service builds that URL from the Resource URI's origin and the request path. This is right when clients reach Envoy at the Resource URI and nothing in front of Envoy changes the path. When a load balancer in front removes a prefix (clients call `https://gw.example.com/invoices/mcp`, Envoy sees `/mcp`), start the check service with `--public-url https://gw.example.com/invoices`. The load balancer must also send the metadata path, `/.well-known/oauth-protected-resource/invoices/mcp`, to Envoy unchanged. Do not set `path_prefix` on Envoy's `http_service`: the check service would see that prefix in the path. The check service reads the path from the check request only, never from headers such as `x-forwarded-uri` or `x-envoy-original-path`.
 
 Deployment files are included in the repository:
-- [`Dockerfile`](../../Dockerfile): multi-stage non-root (`65532:65532`) container image with a `/healthz` health check. **There is no published image.** Build it from the repository and push it to your own registry: `docker build -t registry.example.com/lumoauth-mcp:2.1.0 .`. The image's command is `lumoauth`, so `docker run <image> ext-authz --port 9001` starts the check service.
+- [`Dockerfile`](../../Dockerfile): multi-stage non-root (`65532:65532`) container image with a `/healthz` health check. **There is no published image.** Build it from the repository and push it to your own registry: `docker build -t registry.example.com/lumoauth-mcp:2.1.0 .`. The image's command is `lumoauth`, so `docker run <image> ext-authz --port 9001` starts the check service. Add `--host 0.0.0.0` when Envoy is outside the container's network.
 - [`deploy/kubernetes-sidecar.yaml`](../../deploy/kubernetes-sidecar.yaml): Kubernetes Deployment running `lumoauth` as a sidecar in front of a loopback MCP container. It reads the server key from a Secret. Set its `image:` to the image that you built, and its upstream image to your MCP server.
 - [`deploy/envoy-ext-authz.yaml`](../../deploy/envoy-ext-authz.yaml): Envoy configuration (tested with Envoy 1.34) with `with_request_body` JSON-RPC inspection, upstream identity headers, and the removal of client `x-lumoauth-*` headers.
 
@@ -540,8 +545,11 @@ Run `npx lumoauth --help` for all of them. The common ones:
 | `--lumoauth-url` | `LUMOAUTH_URL` | `https://eu.app.lumoauth.dev` for the EU region |
 | `--upstream` | | The MCP endpoint to protect |
 | `--stdio` | | The command after `--` is a stdio server |
+| `--max-sessions`, `--max-sessions-per-caller` | | With `--stdio`: the most sessions at one time, for all callers and for each one. Each session has its own process (default `100` and `20`) |
+| `--session-idle-timeout` | | With `--stdio`: the minutes after which an unused session is closed (default `30`) |
+| `--pass-env` | | Give the command after `--` this LumoAuth credential of the environment. By default it gets none of them (repeatable) |
 | `--ext-authz` | | Run as an Envoy HTTP `ext_authz` check server |
-| `--port`, `--host` | `PORT` | Where to listen (default `0.0.0.0:8080`) |
+| `--port`, `--host` | `PORT` | Where to listen (default `0.0.0.0:8080`; with `ext-authz`, `127.0.0.1:8080`) |
 | `--path` | | Public path of the MCP endpoint (default: the Resource URI's path) |
 | `--public-url` | | Public URL of the service's root, for the DPoP check, when a proxy in front removes a path prefix (default: the Resource URI's origin) |
 | | `LUMOAUTH_MCP_SERVER_KEY` | The server key (`lmsk_…`). Environment only: there is no flag for it |
@@ -551,7 +559,7 @@ Run `npx lumoauth --help` for all of them. The common ones:
 | `--no-tool-policy` | | Without a server key: do not ask LumoAuth about tools |
 | | `LUMOAUTH_MCP_CLIENT_ID`, `LUMOAUTH_MCP_CLIENT_SECRET` | The server's own client of the [earlier set-up](#the-earlier-set-up-client-credentials) |
 | `--scope` | | A scope that every request needs (repeatable) |
-| `--public` | | A path that needs no token, such as `/health` (repeatable) |
+| `--public` | | A path that `GET` and `HEAD` may read without a token, such as `/health` (repeatable) |
 | `--jit` | | Require a JIT/RAR grant for a tool, e.g. `refund=payment:refund` (repeatable) |
 | `--jit-amount` | | The arguments of a tool that hold the amount and the currency of a call, e.g. `refund=amount,currency` (repeatable) |
 | `--no-outcome-reports` | `LUMOAUTH_MCP_REPORT_OUTCOMES=0` | With a server key: send no [outcome reports](#what-the-package-reports-to-lumoauth) |

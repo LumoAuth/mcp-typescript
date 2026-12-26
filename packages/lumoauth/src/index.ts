@@ -5,7 +5,7 @@
 export { allowedToolNames, createSecureProxy, identityHeadersFor, type ProxyOptions } from './proxy';
 export { createExtAuthzServer, type ExtAuthzOptions } from './ext-authz';
 export { StdioBridge, type StdioBridgeOptions } from './stdio';
-export { startUpstream, waitForUpstream } from './supervise';
+export { childEnvironment, startUpstream, waitForUpstream } from './supervise';
 export {
     filterJsonBody,
     filterSseEvent,

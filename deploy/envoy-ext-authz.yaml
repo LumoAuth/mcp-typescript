@@ -37,6 +37,15 @@ static_resources:
               typed_config:
                 "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
                 stat_prefix: mcp_ingress
+                # Give the check service and the MCP server the same, resolved
+                # path: `/mcp/../healthz` becomes `/healthz` for both.
+                normalize_path: true
+                merge_slashes: true
+                path_with_escaped_slashes_action: REJECT_REQUEST
+                # Some servers read `x_lumoauth_subject` as `x-lumoauth-subject`,
+                # so no header name with an underscore passes.
+                common_http_protocol_options:
+                  headers_with_underscores_action: DROP_HEADER
                 route_config:
                   name: mcp_routes
                   virtual_hosts:
@@ -44,6 +53,7 @@ static_resources:
                       domains: ["*"]
                       routes:
                         # The discovery documents come from the check service, with no token.
+                        # It answers every other path below /.well-known/ with 404.
                         - match:
                             prefix: "/.well-known/"
                           route:

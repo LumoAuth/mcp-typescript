@@ -42,6 +42,7 @@ export {
     type VerifyJitTokenOptions,
 } from './jit';
 export { challengeResponse, discoveryFetchResponse, fetchGate } from './fetch';
+export { printable } from './printable';
 export {
     discoveryMiddleware,
     protectMiddleware,

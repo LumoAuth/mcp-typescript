@@ -68,7 +68,7 @@ spec:
                 secretKeyRef:
                   name: lumoauth-mcp-credentials
                   key: server_key
-          # /healthz is forwarded to the upstream without a token (--public),
+          # A GET of /healthz is forwarded to the upstream without a token (--public),
           # so the probes also check the MCP server behind the sidecar.
           readinessProbe:
             httpGet:

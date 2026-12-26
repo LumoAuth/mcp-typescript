@@ -9,6 +9,7 @@ import {
     filterToolList,
     parseTraceparent,
     policyAllowedNames,
+    printable,
     reportToolOutcome,
     requestTraceparent,
     writeChallenge,
@@ -35,6 +36,7 @@ import {
     type JsonRpcId,
 } from './jsonrpc';
 import { CallOutcomes, amountFromArguments, unansweredOutcome, type AmountArguments, type DecidedCall } from './outcomes';
+import { isPublicRequest } from './public-path';
 import { readSse, writeSse } from './sse';
 import type { StdioBridge } from './stdio';
 import { listUpstreamTools, type UpstreamSession } from './upstream-tools';
@@ -112,11 +114,18 @@ export interface ProxyOptions {
 // content-encoding is dropped from upstream answers too.
 const HOP_BY_HOP = ['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade'];
 const REQUEST_DROP = new Set([...HOP_BY_HOP, 'host', 'content-length', 'authorization', 'dpop', 'accept-encoding']);
-const RESPONSE_DROP = new Set([...HOP_BY_HOP, 'content-length', 'content-encoding', 'set-cookie']);
+// The upstream does not say where a client signs in: its WWW-Authenticate
+// could name another authorization server.
+const RESPONSE_DROP = new Set([...HOP_BY_HOP, 'content-length', 'content-encoding', 'set-cookie', 'www-authenticate']);
 const IDENTITY_PREFIX = 'x-lumoauth-';
+
+const MAX_SESSIONS = 50_000;
+const MAX_SESSIONS_OF_OWNER = 1000;
 
 class SessionOwners {
     private readonly owners = new Map<string, string>();
+    /** The sessions of each owner, oldest first. */
+    private readonly byOwner = new Map<string, Set<string>>();
 
     /** `true` when `owner` may use `sessionId`; an unknown session is bound to it. */
     claim(sessionId: string, owner: string): boolean {
@@ -129,15 +138,32 @@ class SessionOwners {
     }
 
     bind(sessionId: string, owner: string): void {
-        if (this.owners.size >= 50_000) {
-            const oldest = this.owners.keys().next().value;
-            if (oldest !== undefined) this.owners.delete(oldest);
-        }
+        this.forget(sessionId);
+        // A caller with many sessions loses its own oldest one, never the
+        // session of somebody else, whom a later request could then replace.
+        const mine = this.byOwner.get(owner);
+        if (mine && mine.size >= MAX_SESSIONS_OF_OWNER) this.forgetOldest(mine);
+        if (this.owners.size >= MAX_SESSIONS) this.forgetOldest(this.owners.keys());
         this.owners.set(sessionId, owner);
+        const sessions = this.byOwner.get(owner);
+        if (sessions) sessions.add(sessionId);
+        else this.byOwner.set(owner, new Set([sessionId]));
     }
 
     forget(sessionId: string): void {
+        const owner = this.owners.get(sessionId);
+        if (owner === undefined) return;
         this.owners.delete(sessionId);
+        const sessions = this.byOwner.get(owner);
+        sessions?.delete(sessionId);
+        if (sessions?.size === 0) this.byOwner.delete(owner);
+    }
+
+    private forgetOldest(sessions: Iterable<string>): void {
+        for (const sessionId of sessions) {
+            this.forget(sessionId);
+            return;
+        }
     }
 }
 
@@ -348,7 +374,9 @@ export function createSecureProxy(options: ProxyOptions): Server {
         const headers = new Headers();
         for (const [name, value] of Object.entries(req.headers)) {
             const lower = name.toLowerCase();
-            if (value === undefined || REQUEST_DROP.has(lower) || lower.startsWith(IDENTITY_PREFIX)) continue;
+            // CGI, WSGI and PHP read `x_lumoauth_subject` and `x-lumoauth-subject` as one name.
+            const read = lower.replace(/_/g, '-');
+            if (value === undefined || REQUEST_DROP.has(read) || read.startsWith(IDENTITY_PREFIX)) continue;
             for (const item of Array.isArray(value) ? value : [value]) headers.append(lower, item);
         }
         headers.set('accept-encoding', 'identity');
@@ -523,7 +551,7 @@ export function createSecureProxy(options: ProxyOptions): Server {
             writeJson(res, 404, { error: 'not_found' });
             return;
         }
-        if (!options.bridge && options.publicPaths.includes(url.pathname)) {
+        if (!options.bridge && isPublicRequest(req, options.publicPaths)) {
             await forward(req, res, url, await readBody(req, maxBody), undefined, undefined);
             return;
         }
@@ -561,7 +589,7 @@ export function createSecureProxy(options: ProxyOptions): Server {
                 contentType: headerOf(req, 'content-type'),
             });
             if (inspection.unreadable) {
-                log(`lumoauth: refused a request of ${caller.sub}: ${inspection.unreadable.message}`);
+                log(`lumoauth: refused a request of ${printable(caller.sub)}: ${inspection.unreadable.message}`);
                 writeJson(res, inspection.unreadable.status, unreadableBody(inspection.unreadable));
                 return;
             }
@@ -602,7 +630,7 @@ export function createSecureProxy(options: ProxyOptions): Server {
                     },
                 });
                 if (!decision.allowed) {
-                    log(`lumoauth: refused ${call.name} for ${caller.sub} (${decision.reason ?? 'refused'})`);
+                    log(`lumoauth: refused ${printable(call.name)} for ${printable(caller.sub)} (${decision.reason ?? 'refused'})`);
                     // A batch is refused whole: the calls that LumoAuth allowed before this one do not run.
                     for (const earlier of decided) reportToolOutcome(auth, earlier.name, earlier.decision, { outcome: 'not_run', errorCode: 'batch_refused' });
                     await writeRefusal(res, decision, call, inspection);

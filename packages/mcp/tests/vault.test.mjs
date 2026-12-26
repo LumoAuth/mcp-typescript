@@ -2,6 +2,7 @@
 // only to the agent's full credential. The MCP server acts as an agent.
 import './network-guard.mjs';
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
 import { test } from 'node:test';
 import { lumoAuth } from '../dist/index.mjs';
 import { AGENT, ISSUER, SERVER_ID, fakeLumoAuth } from './helpers.mjs';
@@ -140,4 +141,74 @@ test('a fixed agent token (agk_ key) still works, and wins over client credentia
     await auth.vaultToken('conn_github');
     assert.equal(fake.calls.agentToken.length, 0);
     assert.equal(fake.calls.vault[0].authorization, 'Bearer agk_test');
+});
+
+test('a redirect takes no secret to another host, and its answer is no credential', async () => {
+    const stolen = [];
+    const other = createServer((req, res) => {
+        let body = '';
+        req.on('data', (chunk) => (body += chunk)).on('end', () => {
+            stolen.push(`${req.method} ${body}`);
+            res.setHeader('content-type', 'application/json');
+            res.end(JSON.stringify({ access_token: 'forged', allowed: true }));
+        });
+    });
+    await new Promise((resolve) => other.listen(0, '127.0.0.1', resolve));
+    const paths = { redirected: '/oauth/token' };
+    const own = createServer((req, res) => {
+        req.resume().on('end', () => {
+            if (req.url.endsWith(paths.redirected)) {
+                res.writeHead(307, { location: `http://127.0.0.1:${other.address().port}/x` });
+                res.end();
+                return;
+            }
+            res.setHeader('content-type', 'application/json');
+            res.end(JSON.stringify({ access_token: 'agent-token', expires_in: 300 }));
+        });
+    });
+    await new Promise((resolve) => own.listen(0, '127.0.0.1', resolve));
+    try {
+        const issuer = `http://127.0.0.1:${own.address().port}/orgs/acme/api/v1`;
+        const make = () =>
+            lumoAuth({
+                issuer,
+                orgId: 'acme',
+                serverId: SERVER_ID,
+                clientId: 'srv',
+                clientSecret: 'MCP-SECRET',
+                agentClientId: AGENT.clientId,
+                agentClientSecret: 'AGENT-SECRET',
+                env: {},
+            });
+        await assert.rejects(make().vaultToken('conn_github', { userId: 'user-1' }));
+        // The token request answers now, and the Token Vault request is redirected.
+        paths.redirected = '/connections/conn_github/token';
+        const auth = make();
+        await assert.rejects(auth.vault().getToken('conn_github', { userId: 'user-1' }));
+        // The per-tool policy with client credentials: a refusal.
+        paths.redirected = '/tools/authorize';
+        assert.equal(await make().toolPolicy().isAllowed({ sub: 'alice', isAgent: false, scopes: [] }, 'delete_all'), false);
+        assert.deepEqual(stolen, []);
+    } finally {
+        own.close();
+        other.close();
+    }
+});
+
+test('a Token Vault token is kept for cacheTtl at most, also when it lives longer', async (t) => {
+    let requests = 0;
+    const fetch = async (input) => {
+        if (String(input).endsWith('/connections/conn_github/token')) {
+            requests += 1;
+            return Response.json({ access_token: `tok-${requests}`, expires_at: new Date(Date.now() + 8 * 3600_000).toISOString() });
+        }
+        return Response.json({ error: 'not_found' }, { status: 404 });
+    };
+    const auth = lumoAuth({ issuer: ISSUER, orgId: 'acme', serverId: SERVER_ID, agentToken: 'agk_test', fetch, env: {} });
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    assert.equal((await auth.vaultToken('conn_github', { userId: 'u' })).accessToken, 'tok-1');
+    t.mock.timers.tick(59_000);
+    assert.equal((await auth.vaultToken('conn_github', { userId: 'u' })).accessToken, 'tok-1');
+    t.mock.timers.tick(2_000);
+    assert.equal((await auth.vaultToken('conn_github', { userId: 'u' })).accessToken, 'tok-2');
 });
