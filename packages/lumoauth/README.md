@@ -16,13 +16,16 @@
 [![HTTP and stdio](https://img.shields.io/badge/servers-HTTP%20%C2%B7%20stdio-111)](#what-it-does)
 [![License: MIT](https://img.shields.io/badge/license-MIT-111)](#license)
 
-[Quick start](#quick-start) · [What it does](#what-it-does) · [Server key](#the-server-key) · [Tool pinning](#tool-pinning) · [Stops](#how-fast-a-stop-takes-effect) · [Per-tool grants](#per-tool-grants) · [Step-up approval (JIT)](#step-up-approval-for-sensitive-tools---jit) · [Token Vault](#injecting-third-party-api-tokens-from-token-vault---vault) · [Tracing](#distributed-tracing-traceparent) · [Reports](#what-the-package-reports-to-lumoauth) · [Kubernetes & Envoy](#kubernetes-sidecar-and-envoy-ext_authz) · [Options](#options) · [Troubleshooting](#troubleshooting) · [Docs](https://docs.lumoauth.dev/mcp/)
+[Quick start](#quick-start) · [By hand](#set-it-up-by-hand) · [What it does](#what-it-does) · [Server key](#the-server-key) · [Tool pinning](#tool-pinning) · [Stops](#how-fast-a-stop-takes-effect) · [Per-tool grants](#per-tool-grants) · [Step-up approval (JIT)](#step-up-approval-for-sensitive-tools---jit) · [Token Vault](#injecting-third-party-api-tokens-from-token-vault---vault) · [Tracing](#distributed-tracing-traceparent) · [Reports](#what-the-package-reports-to-lumoauth) · [Kubernetes & Envoy](#kubernetes-sidecar-and-envoy-ext_authz) · [Options](#options) · [Troubleshooting](#troubleshooting) · [Docs](https://docs.lumoauth.dev/mcp/)
 
 </div>
 
 ---
 
 ```bash
+# Start here: sign in once, and a protected MCP server runs on this computer
+npx lumoauth dev
+
 # An HTTP MCP server that you already run on port 8000
 npx lumoauth secure --upstream http://127.0.0.1:8000/mcp
 
@@ -42,7 +45,28 @@ With the server key in `LUMOAUTH_MCP_SERVER_KEY`, the same command does more, an
 
 ## Quick start
 
-You need Node 20 or later and a LumoAuth organization. [Create an organization](https://app.lumoauth.dev/register) if you do not have one yet.
+You need Node 20 or later.
+
+```bash
+npx lumoauth dev
+```
+
+Your browser opens. Sign in or sign up there, and approve the connection once. `lumoauth` then registers a server for `http://localhost:8080/mcp`, gets its key and starts it. Without more options it runs a small demo server with three tools. Everyone may use the first one, only you may use the second one, and the third one is blocked. The terminal shows each decision when a client calls a tool.
+
+To protect your own server, give its address, or the command that starts it:
+
+```bash
+npx lumoauth dev --upstream http://127.0.0.1:8000/mcp
+npx lumoauth dev --stdio -- npx -y @modelcontextprotocol/server-everything
+```
+
+Then connect a client, as in [step 4](#4-sign-in-from-a-client). On a localhost address you may call every tool at once, and an edited tool needs no approval. Agents and other people need a grant for a tool that changes something.
+
+`lumoauth dev` stores the server id and the key in `~/.lumoauth/dev.json`, which only your user can read. The next run uses them and needs no browser. `LUMOAUTH_DEV_HOME` names another directory for the file.
+
+## Set it up by hand
+
+For a public address, or to choose each setting, register the server yourself. You need a LumoAuth organization. [Create an organization](https://app.lumoauth.dev/register) if you do not have one yet.
 
 ### 1. Register your server
 

@@ -108,6 +108,8 @@ export interface ProxyOptions {
     /** Largest request body to buffer (default 4 MiB). */
     maxBodyBytes?: number;
     log?: (line: string) => void;
+    /** Called for each tool call that LumoAuth allowed or refused (`lumoauth dev` prints them). */
+    onDecision?: (call: { tool: string; allowed: boolean; approval: boolean; reason?: string }) => void;
 }
 
 // Hop-by-hop and length headers are never copied; fetch decodes bodies, so
@@ -629,8 +631,14 @@ export function createSecureProxy(options: ProxyOptions): Server {
                         else await refreshTools(sessionOf(req, caller), false);
                     },
                 });
+                options.onDecision?.({
+                    tool: printable(call.name),
+                    allowed: decision.allowed,
+                    approval: decision.missingDetails !== undefined,
+                    reason: decision.reason,
+                });
                 if (!decision.allowed) {
-                    log(`lumoauth: refused ${printable(call.name)} for ${printable(caller.sub)} (${decision.reason ?? 'refused'})`);
+                    if (!options.onDecision) log(`lumoauth: refused ${printable(call.name)} for ${printable(caller.sub)} (${decision.reason ?? 'refused'})`);
                     // A batch is refused whole: the calls that LumoAuth allowed before this one do not run.
                     for (const earlier of decided) reportToolOutcome(auth, earlier.name, earlier.decision, { outcome: 'not_run', errorCode: 'batch_refused' });
                     await writeRefusal(res, decision, call, inspection);

@@ -1,8 +1,11 @@
+import { createServer as createNetServer } from 'node:net';
 import { parseArgs } from 'node:util';
 import { KEY_REQUIRED_MESSAGE, lumoAuth, type AuthorizationDetail, type DelegatedCallPolicy, type LumoMcpAuth } from '@lumoauth/mcp';
+import { runDemoServer, DEMO_PRESETS } from './demo-server';
+import { DevError, registerLocalServer, storedServer, type LocalServer } from './dev';
 import { createExtAuthzServer } from './ext-authz';
 import type { AmountArguments } from './outcomes';
-import { createSecureProxy } from './proxy';
+import { createSecureProxy, type ProxyOptions } from './proxy';
 import { StdioBridge } from './stdio';
 import { startUpstream, waitForUpstream } from './supervise';
 import { readUpstreamToolsAsClient } from './upstream-tools';
@@ -12,12 +15,20 @@ const VERSION = '3.0.0';
 const HELP = `lumoauth: put LumoAuth in front of an MCP server
 
 Usage:
+  npx lumoauth dev [--upstream <url> [-- <command that starts it>] | --stdio -- <command>]
   npx lumoauth secure --upstream <url> [options] [-- <command that starts it>]
   npx lumoauth secure --stdio [options] -- <stdio server command>
   npx lumoauth ext-authz [options]
   npx lumoauth check [options]
 
 Commands:
+  dev        Start here. Protect an MCP server on this computer in one step:
+             sign in or sign up in the browser, and lumoauth registers the
+             server, gets its key and starts. Without --upstream or --stdio it
+             runs a small demo server with a tool that everyone may use, one
+             that only you may use and one that is blocked.
+             Options: --port, --name <name>, --org <slug>, --lumoauth-url <url>,
+             --no-browser.
   secure     Serve the MCP server over HTTP behind LumoAuth: OAuth discovery,
              token checks (Bearer and DPoP) and LumoAuth's per-tool policy.
              With a server key: stop checks and tool pinning too.
@@ -281,7 +292,12 @@ function positiveNumber(flag: string, text: string | undefined): number | undefi
     return value;
 }
 
-async function secure(args: string[], command: string[], forceExtAuthz = false): Promise<void> {
+interface DevHooks {
+    onDecision: ProxyOptions['onDecision'];
+    ready: (auth: LumoMcpAuth) => void;
+}
+
+async function secure(args: string[], command: string[], forceExtAuthz = false, dev?: DevHooks): Promise<void> {
     refuseKeyFlag(args);
     const { values } = parseArgs({
         args,
@@ -435,6 +451,7 @@ async function secure(args: string[], command: string[], forceExtAuthz = false):
         jitAmount,
         vaultConnections,
         log,
+        onDecision: dev?.onDecision,
     });
     await new Promise<void>((resolve, reject) => {
         server.once('error', reject);
@@ -443,14 +460,16 @@ async function secure(args: string[], command: string[], forceExtAuthz = false):
 
     const address = server.address();
     const listening = typeof address === 'object' && address ? `${host}:${address.port}` : `${host}:${port}`;
-    log(`lumoauth: ${values.stdio ? `stdio server '${command.join(' ')}'` : values.upstream} is protected by LumoAuth`);
-    log(`  listening      http://${listening}${path}`);
-    log(`  resource       ${config.resource}${config.requireDpop ? '  (DPoP required)' : ''}`);
-    log(`  issuer         ${config.issuer}`);
-    log(`  discovery      ${config.resourceMetadataUrl}`);
-    if (!auth.hasServerKey) log(`  tool policy    ${toolPolicy ? `on (server ${config.serverId})` : 'off'}`);
-    if (config.resource.startsWith('https://')) {
-        log('  Clients must reach this proxy at the Resource URI, through your TLS proxy or tunnel.');
+    if (!dev) {
+        log(`lumoauth: ${values.stdio ? `stdio server '${command.join(' ')}'` : values.upstream} is protected by LumoAuth`);
+        log(`  listening      http://${listening}${path}`);
+        log(`  resource       ${config.resource}${config.requireDpop ? '  (DPoP required)' : ''}`);
+        log(`  issuer         ${config.issuer}`);
+        log(`  discovery      ${config.resourceMetadataUrl}`);
+        if (!auth.hasServerKey) log(`  tool policy    ${toolPolicy ? `on (server ${config.serverId})` : 'off'}`);
+        if (config.resource.startsWith('https://')) {
+            log('  Clients must reach this proxy at the Resource URI, through your TLS proxy or tunnel.');
+        }
     }
     if (auth.runtime && values.upstream) {
         // Read the tool list now, so that the inventory and the summary do
@@ -464,7 +483,8 @@ async function secure(args: string[], command: string[], forceExtAuthz = false):
             log(`lumoauth: the tool list is not read yet (${(error as Error).message}). It is read when the first client lists the tools`);
         }
     }
-    log(auth.summary(toolPolicy));
+    if (dev) dev.ready(auth);
+    else log(auth.summary(toolPolicy));
 
     const stop = () => {
         log('lumoauth: stopping');
@@ -611,12 +631,114 @@ async function check(args: string[]): Promise<void> {
     }
 }
 
+/** `lumoauth dev`: from nothing to a protected server on localhost. */
+async function dev(args: string[], command: string[]): Promise<void> {
+    refuseKeyFlag(args);
+    const { values } = parseArgs({
+        args,
+        strict: true,
+        options: {
+            org: { type: 'string' },
+            'lumoauth-url': { type: 'string' },
+            upstream: { type: 'string' },
+            stdio: { type: 'boolean' },
+            port: { type: 'string' },
+            name: { type: 'string' },
+            'no-browser': { type: 'boolean' },
+        },
+    });
+    if (values.stdio && command.length === 0) throw new UsageError('--stdio needs the server command after --, for example: lumoauth dev --stdio -- node server.js');
+    if (!values.stdio && !values.upstream && command.length > 0) {
+        throw new UsageError('say how the server speaks MCP: --stdio -- <command>, or --upstream <url> -- <command> for an HTTP server');
+    }
+    const demo = !values.stdio && !values.upstream;
+    const port = positiveNumber('port', values.port) ?? 8080;
+    const lumoauthUrl = (values['lumoauth-url'] ?? process.env.LUMOAUTH_URL ?? 'https://app.lumoauth.dev').replace(/\/+$/, '');
+    if (!URL.canParse(lumoauthUrl)) throw new UsageError(`--lumoauth-url must be an address, got '${lumoauthUrl}'`);
+    const org = values.org ?? process.env.LUMOAUTH_ORG_ID;
+    const resource = `http://localhost:${port}/mcp`;
+    const name = values.name ?? (demo ? 'LumoAuth demo' : 'Local MCP server');
+    await assertPortIsFree(port);
+
+    const register = () =>
+        registerLocalServer({ lumoauthUrl, resource, name, presets: demo ? DEMO_PRESETS : undefined, org, openBrowser: !values['no-browser'], log });
+    let server = storedServer(lumoauthUrl, resource, org);
+    if (server && !(await keyWorks(lumoauthUrl, server))) {
+        // The server was deleted, or its key was replaced: start again.
+        server = undefined;
+    }
+    server ??= await register();
+
+    process.env.LUMOAUTH_MCP_SERVER_KEY = server.serverKey;
+    const target = demo ? ['--stdio'] : values.stdio ? ['--stdio'] : ['--upstream', values.upstream as string];
+    const run = demo ? [process.execPath, process.argv[1] ?? '', 'demo-server'] : command;
+    const { org: slug, serverId } = server;
+    const clientName = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'local';
+    await secure(['--lumoauth-url', lumoauthUrl, '--org', slug, '--server', serverId, '--port', String(port), '--host', '127.0.0.1', ...target], run, false, {
+        onDecision: ({ tool, allowed, approval, reason }) =>
+            log(allowed ? `  allowed   ${tool}` : approval ? `  approval  ${tool}: waits for a person` : `  refused   ${tool} (${reason ?? 'refused'})`),
+        ready: () => {
+            log('');
+            log(`Protected by LumoAuth: ${resource}`);
+            log('');
+            log('Connect Claude Code, in another terminal:');
+            log(`  claude mcp add --transport http ${clientName} ${resource}`);
+            log(`  claude mcp login ${clientName}`);
+            log('Any other MCP client: add the address. It opens the sign-in by itself.');
+            if (demo) {
+                log('');
+                log('Then ask it to:');
+                log('  list the invoices           runs: reading is open to everyone who signs in');
+                log('  send invoice inv_2          runs for you: an AI agent on its own would need your approval');
+                log('  delete customer Fabrikam    is refused: nobody may do this');
+            }
+            log('');
+            log(`Rules and history: ${lumoauthUrl}/orgs/${slug}/portal/mcp-servers`);
+            log('Tool calls appear here. Press Ctrl+C to stop.');
+        },
+    });
+}
+
+/** Whether LumoAuth still accepts a key of an earlier start. An unreachable LumoAuth says nothing about the key. */
+async function keyWorks(lumoauthUrl: string, server: LocalServer): Promise<boolean> {
+    const auth = lumoAuth({
+        orgId: server.org,
+        serverId: server.serverId,
+        serverKey: server.serverKey,
+        lumoauthUrl,
+        startupSummary: false,
+        clientInfo: { name: 'lumoauth', version: VERSION },
+        logger: () => undefined,
+    });
+    try {
+        await auth.ready();
+        return auth.runtime?.configFailure !== 'key_refused' && auth.runtime?.configFailure !== 'not_found';
+    } catch {
+        return false;
+    } finally {
+        await auth.close().catch(() => undefined);
+    }
+}
+
+/** Before the browser opens: a taken port would fail only after the sign-in. */
+async function assertPortIsFree(port: number): Promise<void> {
+    const probe = createNetServer();
+    await new Promise<void>((resolve, reject) => {
+        probe.once('error', () => reject(new DevError(`port ${port} is in use. Choose another one with --port`)));
+        probe.listen(port, '127.0.0.1', () => probe.close(() => resolve()));
+    });
+}
+
 export async function main(argv: string[]): Promise<void> {
     const separator = argv.indexOf('--');
     const own = separator >= 0 ? argv.slice(0, separator) : argv;
     const command = separator >= 0 ? argv.slice(separator + 1) : [];
     const [name, ...args] = own;
     switch (name) {
+        case 'dev':
+            return dev(args, command);
+        case 'demo-server':
+            return runDemoServer();
         case 'secure':
             return secure(args, command, false);
         case 'ext-authz':
