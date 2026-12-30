@@ -421,7 +421,7 @@ Each kind has one rule on the server's page:
 
 The kinds `execute`, `external` and `admin` use the rule for `write` until an administrator gives them their own rule. The registration form offers three starting rules. Its tick **Read-only tools for everyone who can sign in** gives the kind `read` the rule **Everyone who can sign in**.
 
-**Asks a person** needs just-in-time approvals, which are part of the Agent Governance add-on and of the Business plan. On a plan without them nobody can approve a call, so LumoAuth refuses such a tool for agents.
+**Asks a person** works on every plan. With the Agent Governance add-on, which the Business plan includes, a person other than the agent's owner approves each call. Without that add-on, the owner of the agent decides each call, and needs the permission `jit.approve` for it. See [Approval of MCP tool calls by the owner](https://docs.lumoauth.dev/agents/jit#owner-approval).
 
 For everything else, grant tools to an agent or a person under **Grant tools to an agent or a person** on the same page. The list offers the tools that the server reported. You can grant single tools, or every tool of the server. Per-tool grants are available on every plan.
 

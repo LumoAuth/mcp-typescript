@@ -289,7 +289,7 @@ Each kind has one rule on the server's page:
 
 The kinds `execute`, `external` and `admin` use the rule for `write` until an administrator gives them their own rule. The registration form offers three starting rules. Its tick **Read-only tools for everyone who can sign in** gives the kind `read` the rule **Everyone who can sign in**.
 
-**Asks a person** needs just-in-time approvals, which are part of the Agent Governance add-on and of the Business plan. On a plan without them nobody can approve a call, so LumoAuth refuses such a tool for agents.
+**Asks a person** works on every plan. With the Agent Governance add-on, which the Business plan includes, a person other than the agent's owner approves each call. Without that add-on, the owner of the agent decides each call, and needs the permission `jit.approve` for it. See [Approval of MCP tool calls by the owner](https://docs.lumoauth.dev/agents/jit#owner-approval).
 
 For everything else, grant tools to an agent or a person under **Grant tools to an agent or a person** on the same page. The list offers the tools that `lumoauth` reported. You can grant single tools, or every tool of the server. Per-tool grants are available on every plan.
 
@@ -499,11 +499,11 @@ The included configuration does all five. It also removes the identity headers o
 **DPoP behind Envoy.** Envoy's check request carries the client's method and path. A DPoP proof must name the URL that the client called (`htu`), and the check service builds that URL from the Resource URI's origin and the request path. This is right when clients reach Envoy at the Resource URI and nothing in front of Envoy changes the path. When a load balancer in front removes a prefix (clients call `https://gw.example.com/invoices/mcp`, Envoy sees `/mcp`), start the check service with `--public-url https://gw.example.com/invoices`. The load balancer must also send the metadata path, `/.well-known/oauth-protected-resource/invoices/mcp`, to Envoy unchanged. Do not set `path_prefix` on Envoy's `http_service`: the check service would see that prefix in the path. The check service reads the path from the check request only, never from headers such as `x-forwarded-uri` or `x-envoy-original-path`.
 
 Deployment files are included in the repository:
-- [`Dockerfile`](../../Dockerfile): multi-stage non-root (`65532:65532`) container image with a `/healthz` health check. **There is no published image.** Build it from the repository and push it to your own registry: `docker build -t registry.example.com/lumoauth-mcp:2.1.0 .`. The image's command is `lumoauth`, so `docker run <image> ext-authz --port 9001` starts the check service. Add `--host 0.0.0.0` when Envoy is outside the container's network.
+- [`Dockerfile`](../../Dockerfile): multi-stage non-root (`65532:65532`) container image with a `/healthz` health check. **There is no published image.** Build it from the repository and push it to your own registry: `docker build -t registry.example.com/lumoauth-mcp:3.0.0 .`. The image's command is `lumoauth`, so `docker run <image> ext-authz --port 9001` starts the check service. Add `--host 0.0.0.0` when Envoy is outside the container's network.
 - [`deploy/kubernetes-sidecar.yaml`](../../deploy/kubernetes-sidecar.yaml): Kubernetes Deployment running `lumoauth` as a sidecar in front of a loopback MCP container. It reads the server key from a Secret. Set its `image:` to the image that you built, and its upstream image to your MCP server.
 - [`deploy/envoy-ext-authz.yaml`](../../deploy/envoy-ext-authz.yaml): Envoy configuration (tested with Envoy 1.34) with `with_request_body` JSON-RPC inspection, upstream identity headers, and the removal of client `x-lumoauth-*` headers.
 
-Without an image of your own, the sidecar container can also be `node:22-alpine` running `npx --yes lumoauth@2.1.0 secure …`. It then downloads the package each time the pod starts, so it needs access to the npm registry and a writable `HOME`.
+Without an image of your own, the sidecar container can also be `node:22-alpine` running `npx --yes lumoauth@3.0.0 secure …`. It then downloads the package each time the pod starts, so it needs access to the npm registry and a writable `HOME`.
 
 ## Check the setup
 
