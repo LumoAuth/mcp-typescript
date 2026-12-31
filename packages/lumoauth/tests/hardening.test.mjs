@@ -119,7 +119,7 @@ test('a tool list in another spelling is removed from an answer', async () => {
 });
 
 test('the MCP server that lumoauth starts gets no credential of lumoauth', () => {
-    const secrets = ['LUMOAUTH_MCP_SERVER_KEY', 'LUMOAUTH_MCP_CLIENT_SECRET', 'LUMOAUTH_AGENT_CLIENT_SECRET', 'LUMOAUTH_AGENT_TOKEN', 'AGENT_CLIENT_SECRET'];
+    const secrets = ['LUMOAUTH_MCP_SERVER_KEY', 'LUMOAUTH_MCP_CLIENT_SECRET', 'LUMOAUTH_AGENT_CLIENT_SECRET', 'LUMOAUTH_AGENT_TOKEN', 'AGENT_CLIENT_SECRET', 'LUMOAUTH_API_KEY'];
     for (const name of [...secrets, 'MY_SETTING']) process.env[name] = 'value';
     try {
         const env = childEnvironment();

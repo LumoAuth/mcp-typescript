@@ -8,6 +8,8 @@ const OWN_SECRETS = [
     'LUMOAUTH_AGENT_CLIENT_SECRET',
     'LUMOAUTH_AGENT_TOKEN',
     'AGENT_CLIENT_SECRET',
+    // An administrator's key, which `lumoauth dev` uses to explain a refused request.
+    'LUMOAUTH_API_KEY',
 ];
 
 /**

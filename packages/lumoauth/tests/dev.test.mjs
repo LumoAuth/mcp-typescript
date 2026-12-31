@@ -23,6 +23,9 @@ describe('lumoauth dev', () => {
     const seen = [];
     let polls = 0;
     let refuseRegistration = false;
+    /** What GET /admin/next-steps answers, and the API keys that asked. */
+    let nextSteps = { status: 404, body: { error: 'not_found' } };
+    const seenKeys = [];
     const home = mkdtempSync(join(tmpdir(), 'lumoauth-dev-'));
 
     before(async () => {
@@ -42,6 +45,10 @@ describe('lumoauth dev', () => {
                     return reply(200, { device_code: 'dc', user_code: 'ABCD-EFGH', verification_uri_complete: `${base}/approve?user_code=ABCD-EFGH`, interval: 1, expires_in: 60 });
                 }
                 if (path === '/oauth/token') return ++polls === 1 ? reply(400, { error: 'authorization_pending' }) : reply(200, { access_token: 'tok' });
+                if (path === '/admin/next-steps') {
+                    seenKeys.push(req.headers['x-api-key']);
+                    return reply(nextSteps.status, nextSteps.body);
+                }
                 if (path === '/admin/mcp/local-servers') {
                     if (refuseRegistration) return reply(403, { message: 'Your plan allows 3 MCP servers.' });
                     return reply(201, { data: { server_id: SERVER_ID, name: 'LumoAuth demo', created: true }, server_key: SERVER_KEY });
@@ -60,9 +67,9 @@ describe('lumoauth dev', () => {
     after(() => lumo.close());
 
     /** Start `lumoauth dev`; PATH is empty, so that no browser of this machine opens. */
-    function start(args = [], stateHome = home) {
+    function start(args = [], stateHome = home, env = {}) {
         const child = spawn(process.execPath, [CLI, 'dev', '--port', String(PORT), '--lumoauth-url', base, ...args], {
-            env: guardedEnv({ PATH: '/nonexistent', LUMOAUTH_DEV_HOME: stateHome }),
+            env: guardedEnv({ PATH: '/nonexistent', LUMOAUTH_DEV_HOME: stateHome, ...env }),
         });
         let out = '';
         child.stderr.on('data', (chunk) => (out += chunk));
@@ -110,6 +117,52 @@ describe('lumoauth dev', () => {
         await run.until(/Press Ctrl\+C/);
         assert.equal(seen.filter((r) => r.path === '/oauth/device_authorization').length, before);
         await run.stop();
+    });
+
+    test('with an API key, the start says why LumoAuth refused a request', async () => {
+        nextSteps = {
+            status: 200,
+            body: {
+                data: {
+                    main: {
+                        key: 'next.refused.mcp.resource.mcp_server.demo',
+                        kind: 'refused',
+                        title: 'A connection to LumoAuth demo was refused',
+                        cause: 'The client asked for a token for another address than the one that is registered.',
+                        fix: 'Give the client the registered address.',
+                        action: { label: 'Open the MCP server', url: `${base}/orgs/acme/portal/mcp-servers/demo` },
+                    },
+                    others: [],
+                },
+            },
+        };
+        const run = start([], home, { LUMOAUTH_API_KEY: 'lmk_dev_test' });
+        await run.until(/Press Ctrl\+C/);
+        await run.until(/ {2}LumoAuth: A connection to LumoAuth demo was refused: The client asked for a token for another address/);
+        await run.until(/ {2}→ Give the client the registered address\. http:\/\/127\.0\.0\.1:\d+\/orgs\/acme\/portal\/mcp-servers\/demo/);
+        assert.deepEqual(seenKeys, ['lmk_dev_test']);
+        assert.ok(!run.output().includes('lmk_dev_test'), 'the key is not printed');
+        await run.stop();
+    });
+
+    test('an earlier LumoAuth, or no API key: the start prints no tip', async () => {
+        seenKeys.length = 0;
+        nextSteps = { status: 404, body: { error: 'not_found', message: 'No route found' } };
+        const old = start([], home, { LUMOAUTH_API_KEY: 'lmk_dev_test' });
+        await old.until(/Press Ctrl\+C/);
+        for (let i = 0; i < 40 && seenKeys.length === 0; i++) await new Promise((resolve) => setTimeout(resolve, 50));
+        assert.deepEqual(seenKeys, ['lmk_dev_test']);
+        await old.stop();
+        assert.doesNotMatch(old.output(), /^ {2}LumoAuth: |^ {2}→|No route found|not_found/m);
+
+        seenKeys.length = 0;
+        nextSteps = { status: 200, body: { data: { main: { key: 'k', kind: 'refused', title: 'Never asked for', cause: 'c', fix: 'f' }, others: [] } } };
+        const plain = start();
+        await plain.until(/Press Ctrl\+C/);
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        await plain.stop();
+        assert.deepEqual(seenKeys, []);
+        assert.doesNotMatch(plain.output(), /Never asked for/);
     });
 
     test('a refused registration is shown as LumoAuth says it', async () => {

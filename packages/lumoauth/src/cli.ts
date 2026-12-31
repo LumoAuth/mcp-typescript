@@ -8,6 +8,7 @@ import type { AmountArguments } from './outcomes';
 import { createSecureProxy, type ProxyOptions } from './proxy';
 import { StdioBridge } from './stdio';
 import { startUpstream, waitForUpstream } from './supervise';
+import { createTips } from './tips';
 import { readUpstreamToolsAsClient } from './upstream-tools';
 
 const VERSION = '3.0.0';
@@ -29,6 +30,9 @@ Commands:
              that only you may use and one that is blocked.
              Options: --port, --name <name>, --org <slug>, --lumoauth-url <url>,
              --no-browser.
+             With an API key of the organization in LUMOAUTH_API_KEY (scope
+             admin:analytics:read), dev also prints why LumoAuth refused a
+             request, and the fix. The key is read from the environment only.
   secure     Serve the MCP server over HTTP behind LumoAuth: OAuth discovery,
              token checks (Bearer and DPoP) and LumoAuth's per-tool policy.
              With a server key: stop checks and tool pinning too.
@@ -674,9 +678,13 @@ async function dev(args: string[], command: string[]): Promise<void> {
     const run = demo ? [process.execPath, process.argv[1] ?? '', 'demo-server'] : command;
     const { org: slug, serverId } = server;
     const clientName = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'local';
+    // With an administrator's key: why LumoAuth refused a request, and the fix. Without one: nothing.
+    const tips = createTips({ lumoauthUrl, org: slug, apiKey: process.env.LUMOAUTH_API_KEY, log });
     await secure(['--lumoauth-url', lumoauthUrl, '--org', slug, '--server', serverId, '--port', String(port), '--host', '127.0.0.1', ...target], run, false, {
-        onDecision: ({ tool, allowed, approval, reason }) =>
-            log(allowed ? `  allowed   ${tool}` : approval ? `  approval  ${tool}: waits for a person` : `  refused   ${tool} (${reason ?? 'refused'})`),
+        onDecision: ({ tool, allowed, approval, reason }) => {
+            log(allowed ? `  allowed   ${tool}` : approval ? `  approval  ${tool}: waits for a person` : `  refused   ${tool} (${reason ?? 'refused'})`);
+            if (!allowed && !approval) tips.afterRefusal();
+        },
         ready: () => {
             log('');
             log(`Protected by LumoAuth: ${resource}`);
@@ -695,6 +703,7 @@ async function dev(args: string[], command: string[]): Promise<void> {
             log('');
             log(`Rules and history: ${lumoauthUrl}/orgs/${slug}/portal/mcp-servers`);
             log('Tool calls appear here. Press Ctrl+C to stop.');
+            void tips.atStart();
         },
     });
 }

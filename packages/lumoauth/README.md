@@ -64,6 +64,15 @@ Then connect a client, as in [step 4](#4-sign-in-from-a-client). On a localhost 
 
 `lumoauth dev` stores the server id and the key in `~/.lumoauth/dev.json`, which only your user can read. The next run uses them and needs no browser. `LUMOAUTH_DEV_HOME` names another directory for the file.
 
+`lumoauth dev` can also say why LumoAuth refused a request. Create an API key in the portal with the scope `admin:analytics:read`, and set it as `LUMOAUTH_API_KEY` before you start. After the start, and when a tool call is refused, the terminal then shows the cause and the fix in two lines:
+
+```text
+  LumoAuth: A connection to Local MCP server was refused: The client asked for a token for another address than the one that is registered.
+  → Give the client the registered address. https://app.lumoauth.dev/orgs/acme/portal/mcp-servers/mcp_…
+```
+
+Each explanation is printed once per run. Without the key, `lumoauth dev` prints no explanation, and nothing else changes. The key is sent to LumoAuth only, and the MCP server that `lumoauth` starts does not get it. The portal shows the same explanation on its home page.
+
 ## Set it up by hand
 
 For a public address, or to choose each setting, register the server yourself. You need a LumoAuth organization. [Create an organization](https://app.lumoauth.dev/register) if you do not have one yet.
@@ -577,6 +586,7 @@ Run `npx lumoauth --help` for all of them. The common ones:
 | `--path` | | Public path of the MCP endpoint (default: the Resource URI's path) |
 | `--public-url` | | Public URL of the service's root, for the DPoP check, when a proxy in front removes a path prefix (default: the Resource URI's origin) |
 | | `LUMOAUTH_MCP_SERVER_KEY` | The server key (`lmsk_…`). Environment only: there is no flag for it |
+| | `LUMOAUTH_API_KEY` | With `dev`: an API key of the organization with the scope `admin:analytics:read`. `dev` then prints why LumoAuth refused a request. Environment only |
 | `--no-stop-checks` | | With a server key: do not confirm tokens with LumoAuth |
 | `--outage-grace` | `LUMOAUTH_MCP_OUTAGE_GRACE` | With a server key: seconds for which a state-changing call passes while LumoAuth cannot be reached (default `30`; `0` rejects the call at once) |
 | `--tool-policy` | | Ask LumoAuth about each tool, whatever the registration's switch says. Needs the server key or the client credentials |

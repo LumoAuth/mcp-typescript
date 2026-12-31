@@ -24,3 +24,4 @@ export { CallOutcomes, amountFromArguments, unansweredOutcome, type AmountArgume
 export { readSse, writeSse, type SseEvent } from './sse';
 export { listUpstreamTools, readUpstreamToolsAsClient, type UpstreamListOptions, type UpstreamSession } from './upstream-tools';
 export { main, parseJitAmountSpecs, publicRequestUrl } from './cli';
+export { createTips, mayCarryApiKey, tipLines, type TipOptions, type Tips } from './tips';
