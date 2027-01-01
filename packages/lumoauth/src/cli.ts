@@ -1,9 +1,11 @@
 import { createServer as createNetServer } from 'node:net';
 import { parseArgs } from 'node:util';
 import { KEY_REQUIRED_MESSAGE, lumoAuth, type AuthorizationDetail, type DelegatedCallPolicy, type LumoMcpAuth } from '@lumoauth/mcp';
+import { isOutsideCheck, runOutsideCheck } from './check-outside';
 import { runDemoServer, DEMO_PRESETS } from './demo-server';
 import { DevError, registerLocalServer, storedServer, type LocalServer } from './dev';
 import { createExtAuthzServer } from './ext-authz';
+import { init } from './init';
 import type { AmountArguments } from './outcomes';
 import { createSecureProxy, type ProxyOptions } from './proxy';
 import { StdioBridge } from './stdio';
@@ -21,8 +23,23 @@ Usage:
   npx lumoauth secure --stdio [options] -- <stdio server command>
   npx lumoauth ext-authz [options]
   npx lumoauth check [options]
+  npx lumoauth check <url> [--json]
+  npx lumoauth init [--org <slug>] [--yes]
 
 Commands:
+  init       Give the project in this folder an agent in LumoAuth, for an
+             application whose agent calls tools. It reads package.json
+             (Next.js, and the sign-in library: Clerk, Auth.js, Auth0,
+             Supabase, Firebase, LumoAuth or none), registers an agent that
+             you approve once in the browser, stores the agent's private key
+             in .lumoauth/ (added to .gitignore), adds the entries that are
+             missing to the environment file, and creates lib/lumoauth.ts and
+             one example tool when they do not exist. It asks before it
+             writes, and a second run changes nothing that is there.
+             Options: --yes (no question), --org <slug>, --lumoauth-url <url>,
+             --name <agent name>, --capability <resource:action> (repeatable,
+             default invoices:read), --act-for-users, --dir <folder>,
+             --no-browser.
   dev        Start here. Protect an MCP server on this computer in one step:
              sign in or sign up in the browser, and lumoauth registers the
              server, gets its key and starts. Without --upstream or --stdio it
@@ -43,6 +60,15 @@ Commands:
   check      Show what LumoAuth's registration says, the discovery document
              and the 401 challenge, and whether LumoAuth accepts the server
              key. Then exit: 0 when all is well, 1 when something is not.
+             With an address (check <url>): check any MCP server from the
+             outside, as a client meets it. This form needs no LumoAuth
+             account and no key, and the server can be of any vendor. It
+             checks the 401 challenge, the protected resource metadata, the
+             authorization server (issuer, PKCE, iss), how clients register,
+             DPoP, and that the server refuses a random token, a token
+             without a signature and a token signed with a foreign key. It
+             names the first check that failed and what to do. --json prints
+             the result as JSON.
 
 Server key:
   LUMOAUTH_MCP_SERVER_KEY  The key of the MCP server (lmsk_...), from the server's
@@ -579,6 +605,8 @@ function checkServerKey(auth: LumoMcpAuth, out: (line?: string) => void): void {
 }
 
 async function check(args: string[]): Promise<void> {
+    // `check <url>` looks at any MCP server from the outside and needs no account.
+    if (isOutsideCheck(args, LUMOAUTH_OPTIONS)) return runOutsideCheck(args, VERSION);
     refuseKeyFlag(args);
     const { values } = parseArgs({ args, strict: true, options: LUMOAUTH_OPTIONS });
     const auth = makeAuth(values);
@@ -752,6 +780,8 @@ export async function main(argv: string[]): Promise<void> {
             return secure(args, command, false);
         case 'ext-authz':
             return secure(args, command, true);
+        case 'init':
+            return init(args);
         case 'check':
             return check(args);
         case '-v':

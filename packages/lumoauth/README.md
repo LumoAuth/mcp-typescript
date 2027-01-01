@@ -16,7 +16,7 @@
 [![HTTP and stdio](https://img.shields.io/badge/servers-HTTP%20%C2%B7%20stdio-111)](#what-it-does)
 [![License: MIT](https://img.shields.io/badge/license-MIT-111)](#license)
 
-[Quick start](#quick-start) · [By hand](#set-it-up-by-hand) · [What it does](#what-it-does) · [Server key](#the-server-key) · [Tool pinning](#tool-pinning) · [Stops](#how-fast-a-stop-takes-effect) · [Per-tool grants](#per-tool-grants) · [Step-up approval (JIT)](#step-up-approval-for-sensitive-tools---jit) · [Token Vault](#injecting-third-party-api-tokens-from-token-vault---vault) · [Tracing](#distributed-tracing-traceparent) · [Reports](#what-the-package-reports-to-lumoauth) · [Kubernetes & Envoy](#kubernetes-sidecar-and-envoy-ext_authz) · [Options](#options) · [Troubleshooting](#troubleshooting) · [Docs](https://docs.lumoauth.dev/mcp/)
+[Quick start](#quick-start) · [By hand](#set-it-up-by-hand) · [What it does](#what-it-does) · [Server key](#the-server-key) · [Tool pinning](#tool-pinning) · [Stops](#how-fast-a-stop-takes-effect) · [Per-tool grants](#per-tool-grants) · [Step-up approval (JIT)](#step-up-approval-for-sensitive-tools---jit) · [Token Vault](#injecting-third-party-api-tokens-from-token-vault---vault) · [Tracing](#distributed-tracing-traceparent) · [Reports](#what-the-package-reports-to-lumoauth) · [Kubernetes & Envoy](#kubernetes-sidecar-and-envoy-ext_authz) · [Agent for an application](#give-an-application-an-agent-init) · [Options](#options) · [Troubleshooting](#troubleshooting) · [Docs](https://docs.lumoauth.dev/mcp/)
 
 </div>
 
@@ -37,6 +37,9 @@ npx lumoauth secure --stdio -- npx -y @modelcontextprotocol/server-everything
 
 # Run as an Envoy HTTP ext_authz check service in Kubernetes / service mesh
 npx lumoauth ext-authz --port 9001
+
+# An application whose agent calls tools: give the project an agent in LumoAuth
+npx lumoauth init
 ```
 
 [LumoAuth](https://lumoauth.dev) signs users in and issues the tokens. `lumoauth` checks each token before anything reaches your server. It works with a server in any language.
@@ -322,7 +325,7 @@ Each kind has one rule on the server's page:
 
 The kinds `execute`, `external` and `admin` use the rule for `write` until an administrator gives them their own rule. The registration form offers three starting rules. Its tick **Read-only tools for everyone who can sign in** gives the kind `read` the rule **Everyone who can sign in**.
 
-**Asks a person** works on every plan. With the Agent Governance add-on, which the Business plan includes, a person other than the agent's owner approves each call. Without that add-on, the owner of the agent decides each call, and needs the permission `jit.approve` for it. See [Approval of MCP tool calls by the owner](https://docs.lumoauth.dev/agents/jit#owner-approval).
+**Asks a person** works on every plan. On the Business plan, which includes separation of duties for agent approvals, a person other than the agent's owner approves each call. On the Developer and Pro plans the owner of the agent may also decide a call, and needs the permission `jit.approve` for it. A call that waits for a person counts as one of the requests that the plan includes each month. See [Approval of MCP tool calls by the owner](https://docs.lumoauth.dev/agents/jit#owner-approval).
 
 For everything else, grant tools to an agent or a person under **Grant tools to an agent or a person** on the same page. The list offers the tools that `lumoauth` reported. You can grant single tools, or every tool of the server. Per-tool grants are available on every plan.
 
@@ -540,6 +543,8 @@ Without an image of your own, the sidecar container can also be `node:22-alpine`
 
 ## Check the setup
 
+The `check` command has two forms. `npx lumoauth check` reads your settings and asks LumoAuth about your own server. `npx lumoauth check <url>` needs no account and checks any MCP server from the outside: see [Check any MCP server from the outside](#check-any-mcp-server-from-the-outside).
+
 `npx lumoauth check` prints what the registration says, the discovery document and the `401` challenge. It also prints what the authorization server offers: PKCE, client metadata documents and dynamic registration.
 
 With `LUMOAUTH_MCP_SERVER_KEY` set, the check asks LumoAuth with the key. It states whether LumoAuth accepts the key, the mode of tool pinning, the number of approved and withheld tools, and whether per-tool grants are on. The command exits with code 1 when LumoAuth does not accept the key, when the server is not active, or when the registration needs a key and none is set. It never prints the key.
@@ -566,6 +571,193 @@ Server key:
   per-tool grants       on
   review                https://app.lumoauth.dev/orgs/acme/portal/mcp-servers/12#tools
 ```
+
+### Check any MCP server from the outside
+
+`npx lumoauth check <url>` checks an MCP server the way a client meets it. This form needs no LumoAuth account, no organization and no key. The server can be of any vendor, with any authorization server.
+
+```bash
+npx lumoauth check https://mcp.example.com/mcp
+```
+
+The command sends only what any client can send. It reads no LumoAuth setting from the environment, and it sends no credential of yours. It checks these things, in the order in which a client meets them:
+
+1. The address answers, and it uses TLS. Plain `http` is accepted on `localhost` only.
+2. A call without a token gets `401`, and the answer names the protected resource metadata (RFC 9728).
+3. The metadata can be read, its `resource` is the address, and it names an authorization server.
+4. The authorization server publishes its metadata under the same issuer (RFC 8414 or OpenID Connect discovery). It offers PKCE with S256, and it says whether the authorization response carries `iss` (RFC 9207).
+5. How a client gets a client ID: Client ID Metadata Documents or dynamic client registration.
+6. Whether the server requires DPoP (RFC 9449).
+7. The server refuses a random token, a token without a signature (`alg: none`) and a token that a foreign key signed. The last two carry the right issuer and audience. So the check finds a server that reads the claims and does not verify the signature.
+
+```console
+$ npx lumoauth check http://localhost:3000/mcp
+MCP server http://localhost:3000/mcp
+
+Address
+  ✓ The server answers at this address
+      HTTP 401 to a request without a token.
+
+Without a token
+  ✓ A call without a token is refused
+      HTTP 401.
+  ✓ The 401 names the protected resource metadata
+      WWW-Authenticate: Bearer, resource_metadata present, scope "invoices:read".
+
+Protected resource metadata
+  ✓ The protected resource metadata can be read
+      http://localhost:3000/.well-known/oauth-protected-resource/mcp
+  ✓ The metadata names the address that the client uses
+      resource is http://localhost:3000/mcp.
+  ✓ The metadata names an authorization server
+      https://app.lumoauth.dev/orgs/acme/api/v1
+
+Authorization server
+  ✓ The authorization server publishes its metadata
+      https://app.lumoauth.dev/.well-known/oauth-authorization-server/orgs/acme/api/v1
+  ✓ The issuer in the metadata is the issuer that was asked for
+      https://app.lumoauth.dev/orgs/acme/api/v1
+  ✓ The sign-in and token endpoints use TLS
+  ✓ PKCE with S256 is offered
+  ✓ The resource parameter is honoured
+      The metadata says resource_indicators_supported.
+  ✓ The authorization response carries iss
+      authorization_response_iss_parameter_supported is true.
+
+Client registration
+  ✓ Client ID Metadata Documents
+      Offered: a client that publishes a metadata document needs no registration.
+  · Dynamic client registration
+      Advertised, and closed to a client without an initial access token (HTTP 403). MCP clients carry no such token.
+
+DPoP
+  · DPoP
+      Not required: the server accepts bearer tokens, which work from any machine that holds a copy. The authorization server offers DPoP, so a client that sends proofs gets a bound token.
+
+Calls that the server must refuse
+  ✓ A token that nobody issued is refused
+      HTTP 401.
+  ✓ A token without a signature is refused
+      HTTP 401.
+  ✓ A token signed with a foreign key is refused
+      HTTP 401.
+
+16 passed, 0 failed, 0 warnings, 0 skipped
+
+These checks sent no credential. The checks that need a real token are in the LumoAuth CLI:
+  lumo mcp doctor http://localhost:3000/mcp --interactive
+They cover a token for another audience, DPoP proofs and tools/list with a good token.
+```
+
+A line starts with `✓` for a check that passed, `✗` for one that failed and `!` for a warning. A line with `·` states a fact, and `-` marks a check that could not run. When a check fails, the report ends with the first problem: which check failed, what the command saw, and what to do.
+
+```console
+$ npx lumoauth check http://localhost:8787/mcp
+MCP server http://localhost:8787/mcp
+
+Address
+  ✓ The server answers at this address
+      HTTP 200 to a request without a token.
+
+Without a token
+  ✗ A call without a token is refused
+      The server answered tools/list without any token. Anybody who can reach the address can call it.
+      → Check the token before the request reaches a tool. The LumoAuth packages do it for every request: @lumoauth/mcp in the server's code, or 'npx lumoauth secure' in front of the server.
+
+1 passed, 1 failed, 0 warnings, 0 skipped
+
+First problem (security): A call without a token is refused
+  The server answered tools/list without any token. Anybody who can reach the address can call it.
+  Fix: Check the token before the request reaches a tool. The LumoAuth packages do it for every request: @lumoauth/mcp in the server's code, or 'npx lumoauth secure' in front of the server.
+  See: MCP authorization; RFC 6750 §3
+```
+
+The command exits with code 1 when a check failed. Warnings do not change the code. `--json` prints the same result as JSON, and each check has a stable `id` such as `challenge.no_token` or `refusals.unsigned`.
+
+Three things to know:
+
+- The command follows no redirect, and it talks only to `https` addresses and to `http` addresses on this computer.
+- For dynamic registration it sends one registration without a credential, whose redirect address is not a URI. A correct endpoint refuses it. If an endpoint registers it, the report says so, and the command deletes that client when the answer allows it.
+- A local authorization server with a certificate of your own authority needs `NODE_EXTRA_CA_CERTS` set to the file of that authority.
+
+These checks need no token. Three more checks need a real one: a token for another audience, DPoP proofs, and `tools/list` with a good token. They are in the LumoAuth CLI: `lumo mcp doctor https://mcp.example.com/mcp --interactive`. You sign in through the browser at the authorization server of the MCP server.
+
+## Give an application an agent (`init`)
+
+`npx lumoauth init` is for an application whose agent calls tools, such as a Next.js application with the Vercel AI SDK. It is not about an MCP server. Run it in the folder of the project:
+
+```bash
+npx lumoauth init
+```
+
+The command registers an agent for the project in your LumoAuth organization. You approve the agent once in the browser. No administrator credential stays on the computer, and you copy nothing from the portal.
+
+1. **It reads `package.json`.** It finds Next.js, and the sign-in library of the project: Clerk, Auth.js, Auth0, Supabase, Firebase, LumoAuth or none.
+2. **It shows what it will do and asks.** `--yes` skips the question. Without a terminal and without `--yes`, it writes nothing.
+3. **It opens your browser.** You sign in or create an account, and you choose the organization. `--org <slug>` names the organization in advance.
+4. **You approve the agent.** The terminal prints a code and a key fingerprint. Approve only when the page shows the same two values. The page ticks in advance only a capability that reads.
+5. **It writes the files.** A second run changes nothing that is there.
+
+```console
+$ npx lumoauth init
+Project: my-agent (Next.js ^16.5.3)
+Sign-in library: LumoAuth (@lumoauth/nextjs)
+LumoAuth: https://app.lumoauth.dev, organization: you choose it in the browser
+
+This command will:
+  - register the agent "my-agent" in LumoAuth. You approve it once in the browser.
+    It asks for: invoices:read
+  - store the agent's private key in .lumoauth/, readable by you only
+  - add the LumoAuth entries that are missing to .env.local. Values that are set stay.
+  - keep lib/lumoauth.ts, which exists
+  - keep lib/tools/list-invoices.ts, which exists
+
+Continue? [Y/n]
+Sign in or create a free account in your browser:
+  https://app.lumoauth.dev/connect?port=35809&state=…
+Approve the agent on the page that opened. Organization: acme
+  Code: TWHQ-FNMH
+  Key fingerprint: b19b-X0ar-4Qre-qhhr
+Approve only when the page shows the same fingerprint.
+Waiting for the approval...
+Registered the agent agt_44a61509042fc53f in acme.
+
+Wrote:
+  .lumoauth/agents/app.lumoauth.dev/acme/default.key.pem  (the agent's private key, mode 0600)
+  .env.local  (added LUMOAUTH_URL, LUMOAUTH_ORG_ID, LUMOAUTH_HOME, NEXT_PUBLIC_LUMOAUTH_URL, NEXT_PUBLIC_LUMOAUTH_ORG_ID, NEXT_PUBLIC_LUMOAUTH_CLIENT_ID, NEXT_PUBLIC_LUMOAUTH_REDIRECT_URI, LUMOAUTH_SECRET)
+Kept, because they exist: lib/lumoauth.ts, lib/tools/list-invoices.ts
+
+Next:
+  1. npm run dev, and open http://localhost:3000
+The agent holds: invoices:read. Change this on the page of the agent:
+  https://app.lumoauth.dev/orgs/acme/portal/agents/agt_44a61509042fc53f
+```
+
+This output is from a project that `npx create-lumo-agent` made, so the two files of step 5 exist already.
+
+What the command writes:
+
+| What | Where | Rule |
+| --- | --- | --- |
+| The agent's private key | `.lumoauth/`, file mode `0600`, folders `0700` | The command adds `.lumoauth/` to `.gitignore`. The key never leaves the computer: LumoAuth gets the public key only. |
+| The settings | `.env.local`, or `.env` in a project that is not Next.js | Only the entries that are missing are added. A value that is set stays. In a Next.js project the command adds `.env.local` to `.gitignore`. |
+| `lib/lumoauth.ts` | Next to your code (`src/lib/` in a project with `src/`; `.js` without TypeScript) | Written only when the file does not exist. It creates the agent and the Guard. |
+| One example tool | `lib/tools/list-invoices.ts` | Written only when the file does not exist. It shows a tool with a label, behind the Guard. |
+
+The agent signs in with its key (`private_key_jwt`), and its tokens are bound to a key with DPoP. [`@lumoauth/agent`](https://www.npmjs.com/package/@lumoauth/agent) reads the stored agent when `LUMOAUTH_HOME` names the folder, and the command writes that entry.
+
+For a project that signs its users in with LumoAuth, the command also writes the client ID of the **Starter App** of the organization and the redirect address `http://localhost:3000/auth/callback`, which the Starter App allows. You register no application. For a project with another sign-in library, it writes no sign-in entry. It then asks for an agent that may act for your users, and it prints the two steps for **Users from your identity provider**.
+
+| Option | Meaning |
+| --- | --- |
+| `--yes` | Write without the question |
+| `--org <slug>` | The organization. Without it, you choose the organization in the browser |
+| `--lumoauth-url <url>` | `https://eu.app.lumoauth.dev` for the EU region. The default is `LUMOAUTH_URL`, else `https://app.lumoauth.dev` |
+| `--name <agent name>` | The name of the agent. The default is the name in `package.json` |
+| `--capability <resource:action>` | A capability that the agent asks for (repeatable). The default is `invoices:read` |
+| `--act-for-users` | Ask for an agent that may act for your users |
+| `--dir <folder>` | The folder of the project. The default is the current folder |
+| `--no-browser` | Open no browser, and print the address. Needs `--org` |
 
 ## Options
 
@@ -625,6 +817,9 @@ Run `npx lumoauth --help` for all of them. The common ones:
 | `Dynamic client registration is not enabled` | The client tried to register itself, which is off by default. | Give the client a client ID, as in [step 4](#4-sign-in-from-a-client). |
 | The list of tools is empty | **Per-tool grants** is on and the caller has no grant, or `lumoauth` could not read its settings from LumoAuth. | See [Per-tool grants](#per-tool-grants) and the log of `lumoauth`. |
 | `400`, `413` or `415` on a request that worked before | A server key, the per-tool policy or `--jit` is in use, and `lumoauth` cannot read the body for certain. The log names the reason. | See [Requests that cannot be checked](#requests-that-cannot-be-checked). |
+| `lumoauth init` prints `nobody approved the agent before the code expired` | The approval page was not answered in time. The command wrote nothing. | Run the command again, and approve the new code. |
+| `lumoauth init` prints `this command asks before it writes, and there is no terminal to ask in` | The command runs without a terminal, for example in a script. | Pass `--yes`. |
+| `lumoauth init` prints `without a browser on this computer, name the organization` | `--no-browser` is set and no organization is named. | Pass `--org <slug>`, the part after `/orgs/` in the address of the portal. |
 | A changed Resource URI has no effect | `lumoauth` reads the Resource URI at start-up only. | Restart `lumoauth`. |
 
 ## License

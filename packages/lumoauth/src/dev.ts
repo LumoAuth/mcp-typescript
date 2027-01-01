@@ -72,7 +72,7 @@ function writeState(change: (state: Record<string, LocalServer>) => void): void 
     chmodSync(file, 0o600);
 }
 
-function openInBrowser(url: string): void {
+export function openInBrowser(url: string): void {
     const [command, args] =
         process.platform === 'darwin' ? ['open', [url]] : process.platform === 'win32' ? ['rundll32', ['url.dll,FileProtocolHandler', url]] : ['xdg-open', [url]];
     try {
@@ -161,9 +161,17 @@ async function waitForApproval(lumoauthUrl: string, org: string, signIn: DeviceS
 
 /**
  * Ask `/connect` which organization the person works in, then hand the same
- * browser tab over to the approval page of that organization.
+ * browser tab over to the page that `start` names for that organization.
+ *
+ * The browser comes back to a loopback port of this process with the
+ * organization's slug and the `state` of this call. Nothing secret travels
+ * there. `start` runs once, for the organization of the answer.
  */
-async function signInThroughBrowser(options: RegisterOptions): Promise<{ org: string; signIn: DeviceSignIn }> {
+export async function organizationThroughBrowser<T>(
+    lumoauthUrl: string,
+    log: (line: string) => void,
+    start: (org: string) => Promise<{ location: string; value: T }>,
+): Promise<{ org: string; value: T }> {
     const state = randomBytes(24).toString('base64url');
     return new Promise((resolve, reject) => {
         const server = createServer((req, res) => {
@@ -178,10 +186,10 @@ async function signInThroughBrowser(options: RegisterOptions): Promise<{ org: st
                 server.close();
                 settle();
             };
-            startDeviceSignIn(options.lumoauthUrl, org).then(
-                (signIn) => {
-                    res.writeHead(302, { Location: signIn.verificationUrl, 'Cache-Control': 'no-store', Connection: 'close' }).end();
-                    finish(() => resolve({ org, signIn }));
+            start(org).then(
+                ({ location, value }) => {
+                    res.writeHead(302, { Location: location, 'Cache-Control': 'no-store', Connection: 'close' }).end();
+                    finish(() => resolve({ org, value }));
                 },
                 (error: Error) => {
                     res.writeHead(502, { 'Content-Type': 'text/plain', Connection: 'close' }).end(`lumoauth: ${error.message}`);
@@ -197,12 +205,20 @@ async function signInThroughBrowser(options: RegisterOptions): Promise<{ org: st
         server.listen(0, '127.0.0.1', () => {
             const address = server.address();
             const port = typeof address === 'object' && address ? address.port : 0;
-            const url = `${options.lumoauthUrl}/connect?port=${port}&state=${state}`;
-            options.log('Sign in or create a free account in your browser:');
-            options.log(`  ${url}`);
+            const url = `${lumoauthUrl}/connect?port=${port}&state=${state}`;
+            log('Sign in or create a free account in your browser:');
+            log(`  ${url}`);
             openInBrowser(url);
         });
     });
+}
+
+async function signInThroughBrowser(options: RegisterOptions): Promise<{ org: string; signIn: DeviceSignIn }> {
+    const { org, value } = await organizationThroughBrowser(options.lumoauthUrl, options.log, async (chosen) => {
+        const signIn = await startDeviceSignIn(options.lumoauthUrl, chosen);
+        return { location: signIn.verificationUrl, value: signIn };
+    });
+    return { org, signIn: value };
 }
 
 /** Sign in, register the local server or get a new key for it, and remember the key. */
