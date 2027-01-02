@@ -13,7 +13,7 @@ import { startUpstream, waitForUpstream } from './supervise';
 import { createTips } from './tips';
 import { readUpstreamToolsAsClient } from './upstream-tools';
 
-const VERSION = '3.0.0';
+const VERSION = '3.1.0';
 
 const HELP = `lumoauth: put LumoAuth in front of an MCP server
 
